@@ -51,6 +51,7 @@ from lazy import _inputs as inputs_lib
 from lazy import _steps
 from lazy import _typing
 from lazy import _unseen
+from lazy import _validation
 from lazy import _warnings
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
@@ -342,6 +343,9 @@ _FITTED = (
     "_rest_names",
     "_map",
     "_context",
+    "_fit_groups",
+    "_fit_validation",
+    "split_provenance_",
     "n_features_in_",
     "feature_names_in_",
 )
@@ -626,6 +630,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             statistics from ``SeedSequence([random_state, k, 1])``, and the
             table's from ``SeedSequence([random_state, len(columns)])``,
             ``None`` as 0; and so are the folds of ``reducer="pls"``.
+        validation: Optional validation split specification resolved by
+            :func:`lazy._validation.resolve_splits` for ``reducer="pls"``
+            (or ``table="pls"``) and adaptive reducers: an integer fold
+            count of at least 2, a scikit-learn CV splitter, an iterable of
+            ``(train, val)`` index pairs, or 1-D holdout indices or boolean
+            mask (adaptive reducers only; ``pls`` requires at least 2 folds).
+            Separate ``(X_val, y_val)`` pairs are refused. An adaptive
+            reducer uses only the last resolved fold and trains once.
+        split_provenance_: Set by ``fit``: the immutable
+            :class:`~lazy._validation.SplitProvenance` describing the
+            resolved internal split used by an adaptive reducer or ``"pls"``
+            cross-validation, or ``None`` when no internal split ran.
         encoders_: The fitted encoder of each column of items, by the
             column's name, in the order of ``columns``.
         augmentations_: The fitted augmentations of each column of items,
@@ -712,6 +728,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     :attr:`schema_`, the resolved input columns and traced outputs.
     """
 
+    # Request groups by default so grouped searches with metadata routing
+    # enabled succeed without calling set_fit_request(groups=True).
+    __metadata_request__fit = {"groups": True}
+
     # Set by fit, declared for the type checker: the reduction, a
     # _Components, a _Module or a _Passthrough.
     _map: Any
@@ -729,6 +749,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         remainder: Any = "infer",
         categorical_encoder: Any = None,
         random_state: int | None = None,
+        validation: Any = None,
     ) -> None:
         self.columns = columns
         self.n_columns = n_columns
@@ -740,6 +761,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.remainder = remainder
         self.categorical_encoder = categorical_encoder
         self.random_state = random_state
+        self.validation = validation
 
     # To a tensor of a table; a path of gradients starts inside, at the
     # leaves of :meth:`_leaves`.
@@ -1042,7 +1064,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         return found
 
-    def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
+    def fit(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: Any, y: Any = None, groups: Any = None
+    ) -> Tabularizer:
         """Builds the encoders, and fits the reduction on the context.
 
         Each item is encoded once; :meth:`fit_transform` does the same work
@@ -1053,6 +1077,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 by position.
             y: The targets, one for each row, or ``None``; see
                 :meth:`fit_transform`.
+            groups: Optional 1-D group labels of length ``len(X)`` with no
+                missing values, forwarded to ``"pls"`` cross-validation and
+                adaptive reducer splits.
 
         Returns:
             The tabularizer itself.
@@ -1079,12 +1106,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 the table unchanged and a column of it is not numeric, or
                 two output columns would have one name.
         """
-        self.fit_transform(X, y)
+        self.fit_transform(X, y, groups=groups)
         # Only a pipeline's training uses it.
         self.__dict__.pop("_context", None)
+        self.__dict__.pop("_fit_groups", None)
+        self.__dict__.pop("_fit_validation", None)
         return self
 
-    def fit_transform(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
+    def fit_transform(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: Any, y: Any = None, groups: Any = None
+    ) -> pd.DataFrame:
         """Fits as :meth:`fit` does, and returns the table it encoded.
 
         If the step trains through the model, it keeps the embeddings of
@@ -1100,6 +1131,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 :class:`~lazy.encoders.Network` with ``train``, uses them.
                 ``"pls"`` needs them when it reduces, and ``"corr"`` reads
                 them.
+            groups: Optional 1-D group labels of length ``len(X)`` with no
+                missing values, forwarded to ``"pls"`` cross-validation and
+                adaptive reducer splits.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -1118,9 +1152,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 )
             if not self.columns:
                 raise ValueError("columns must name at least one column")
-        return self._fit_table(X, y)
+        return self._fit_table(X, y, groups=groups)
 
-    def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
+    def _fit_table(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: Any, y: Any, groups: Any = None
+    ) -> pd.DataFrame:
         """Fits as :meth:`fit_transform` does, on the columns it is given.
 
         The columns of items fitted are those of :meth:`_given`. With none,
@@ -1131,6 +1167,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Args:
             X: The table, as :meth:`fit` takes it.
             y: The targets, as :meth:`fit_transform` takes them.
+            groups: Optional 1-D group labels forwarded to the reduction and
+                adaptive split.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -1265,9 +1303,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     )
                 seen_labels[label] = col
             self._rest_names = self._names_of(rest)
+            val_spec = (
+                tuple(self.validation)
+                if isinstance(self.validation, Iterator)
+                else self.validation
+            )
             self.__dict__.update(
                 self._fit_reduction(
-                    blocks, others, self._weights_of(given), y, plan
+                    blocks,
+                    others,
+                    self._weights_of(given),
+                    y,
+                    plan,
+                    X=frame,
+                    groups=groups,
+                    validation=val_spec,
                 )
             )
             names = pd.Index(self.get_feature_names_out())
@@ -1284,6 +1334,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if self.trains_through_model:
             # For _fit_through, which then encodes no item of X again.
             self._context = (X, blocks, rest)
+            self._fit_groups = groups
+            self._fit_validation = val_spec
         return table
 
     def _check_parameters(self) -> None:
@@ -1889,6 +1941,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         state = dict(super().__getstate__())
         state.pop("_context", None)
+        state.pop("_fit_groups", None)
+        state.pop("_fit_validation", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1911,6 +1965,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         state.setdefault("table", "reduce")
         state.setdefault("statistics", False)
         state.setdefault("noise_floor", False)
+        state.setdefault("validation", None)
         if "encoders_" in state:
             state.setdefault("statistics_", {})
             state.setdefault("noise_floor_", {})
@@ -2079,13 +2134,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             totals=totals,
         )
 
-    def _fit_reduction(
+    def _fit_reduction(  # noqa: GS030 - scikit-learn's X, y.
         self,
         blocks: list[_typing.FloatArray],
         others: _typing.FloatArray,
         weights: str | Sequence[float] | None,
         y: Any,
         plan: _Plan,
+        *,
+        X: Any = None,
+        groups: Any = None,
+        validation: Any = None,
     ) -> dict[str, Any]:
         """The fitted standardization, and the components kept or the module.
 
@@ -2109,6 +2168,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             y: The targets of the rows, shape (n_rows,), or ``None``; only
                 ``"pls"`` and ``"corr"`` read them.
             plan: How many columns each source may keep, and how.
+            X: Optional input table passed verbatim to CV splitters for
+                ``"pls"``.
+            groups: Optional 1-D group labels of length ``n_rows`` for
+                ``"pls"`` cross-validation.
+            validation: Optional pre-materialized validation specification
+                for ``"pls"`` cross-validation.
 
         Returns:
             The fitted attributes ``mean_``, ``scale_``,
@@ -2139,6 +2204,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             **computed.attributes,
             "noise_floor_": {},
             "table_block_": len(blocks),
+            "split_provenance_": None,
         }
         # The columns of a table that passes beside the reduced columns.
         passing = plan.passing
@@ -2179,6 +2245,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return fitted
         methods = list(plan.methods)
         targets = self._targets(methods, y, len(others))
+        seed = 0 if self.random_state is None else self.random_state
+        val_spec = self.validation if validation is None else validation
+        has_pls = any(m == "pls" for m in methods)
+        full_pls: _validation.ResolvedSplits | None = None
+        if has_pls and (val_spec is not None or groups is not None):
+            assert targets is not None
+            full_pls = _resolve_pls_full(
+                val_spec,
+                X,
+                targets,
+                groups,
+                len(others),
+                seed,
+            )
+            fitted["split_provenance_"] = full_pls.provenance
+        prov_is_full = full_pls is not None
         for rows, unchanged in zip(present, passing, strict=False):
             if rows.sum() < 2 and not unchanged:
                 raise ValueError(
@@ -2242,6 +2324,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             budget and is cut to its principal components alone, and
             ``cut`` records it.
             """
+            nonlocal prov_is_full
             # A block of statistics and the table are columns made by hand,
             # and a budget of its own leaves no column to the others: the
             # floor leaves them whole.
@@ -2254,6 +2337,37 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
             if (index, kind, cap, floored) not in found:
                 rows = rows_of_source[index]
+                pls_folds: (
+                    Sequence[tuple[_typing.IntArray, _typing.IntArray]] | None
+                ) = None
+                if kind == "pls":
+                    if full_pls is not None:
+                        pls_folds = _project_folds(
+                            full_pls.folds, rows, len(others)
+                        )
+                    else:
+                        n_sub = int(rows.sum())
+                        is_full = bool(rows.all())
+                        if n_sub >= _PLS_MIN_ROWS and (
+                            fitted["split_provenance_"] is None
+                            or (is_full and not prov_is_full)
+                        ):
+                            fitted["split_provenance_"] = (
+                                _validation.SplitProvenance(
+                                    kind="kfold",
+                                    n_rows=n_sub,
+                                    n_splits=min(_PLS_FOLDS, n_sub),
+                                    splitter_name="KFold",
+                                    grouped=False,
+                                    chronological=False,
+                                    covered_rows=np.arange(
+                                        n_sub, dtype=np.intp
+                                    ),
+                                    uncovered_rows=np.empty(0, dtype=np.intp),
+                                    random_state=seed,
+                                )
+                            )
+                            prov_is_full = is_full
                 # Classes reach "corr" alone; "pls" reads numbers.
                 center, components, scores, floor = self._directions(
                     kind,
@@ -2267,6 +2381,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     seeds[index],
                     varying[index] if floored else None,
                     observed=observed_of[index],
+                    folds=pls_folds,
                 )
                 # A copy, which frees the rest of the decomposition.
                 found[index, kind, cap, floored] = (
@@ -2829,6 +2944,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         floor: int | None = None,
         *,
         observed: npt.NDArray[np.bool_] | None = None,
+        folds: (
+            Sequence[tuple[_typing.IntArray, _typing.IntArray]] | None
+        ) = None,
     ) -> tuple[
         _typing.FloatArray,
         _typing.FloatArray,
@@ -2858,6 +2976,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 floor.
             observed: Optional boolean mask marking present entries of each
                 column for item blocks with missing cells.
+            folds: Optional explicit ``(train, held)`` index pairs for
+                ``"pls"`` cross-validation.
 
         Returns:
             A tuple (mean, directions, scores, cut): the mean of the rows,
@@ -2903,7 +3023,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return mean, directions, variances * factor**2, cut
         assert y is not None  # Given for "pls".
         mean, directions, gains = _partial_least_squares(
-            source, y, most, eps, rng, observed=observed
+            source, y, most, eps, rng, observed=observed, folds=folds
         )
         return mean, directions, gains * total, None
 
@@ -3217,14 +3337,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         else:
             y = np.asarray(y, dtype=np.float64)
         context = self.__dict__.pop("_context", None)
+        fit_groups = self.__dict__.pop("_fit_groups", None)
+        fit_validation = self.__dict__.pop("_fit_validation", None)
         if isinstance(self._map, _Passthrough):
             # Every source passes, so there is nothing to train.
             return self.transform(X)
         if context is not None and context[0] is X:
             blocks, rest = context[1:]
+            groups = fit_groups
+            effective_val = fit_validation
         else:
             blocks, rest = self._encoded(self._packed(X))
-        del context
+            groups = None
+            effective_val = self.validation
+        del context, fit_groups, fit_validation
         # The fitted reduction: the module, or the default that an "mlp"
         # network must beat.
         default = None if _adaptive.is_module(reducer.network) else self._map
@@ -3266,9 +3392,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             [_owners(blocks), np.full(others.shape[1], n_blocks)]
         )
         rng = np.random.default_rng(reducer.random_state)
-        parts = reducer.split(len(y), rng, stratify=stratify)
+        parts, support_pool, provenance = reducer.resolve_split(
+            X,
+            y,
+            rng,
+            groups=groups,
+            stratify=stratify,
+            validation=effective_val,
+        )
         # Exclude validation queries (choosing | deciding), matching _floor.
-        fitting = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
+        fitting = np.union1d(support_pool, parts[1])
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         fit_moments = self._fit_moments(
             [block[fitting] for block in blocks],
@@ -3394,6 +3527,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     (objective, grid),
                     reducer.random_state,
                     params_for,
+                    support_pool=support_pool,
+                    groups=groups,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -3421,9 +3556,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     grid,
                     bool(np.isnan(fill)),
                     floor,
+                    support_pool=support_pool,
                 )
         finally:
             training.train(False)
+        self.split_provenance_ = provenance
         self.default_loss_ = math.nan if floor is None else float(floor.mean())
         self.kept_ = "default" if found is None else "network"
         # A network kept after a step was fitted to the training queries'
@@ -3496,6 +3633,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         scoring: tuple[str, Any],
         random_state: int | None,
         params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
+        *,
+        support_pool: _typing.IntArray | None = None,
+        groups: Any = None,
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
@@ -3531,6 +3671,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 training queries is spawned.
             params_for: Callable returning fit parameters for a step or model
                 name sliced to the given row positions.
+            support_pool: Optional uncapped support row positions matching
+                ``parts``; defaults to rows outside ``parts[1:]``.
+            groups: Optional 1-D group labels of length ``len(y)``.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -3539,7 +3682,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         blocks, others, rest = context
         support, queries, _, deciding = parts
-        fitting = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
+        fitting = (
+            np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
+            if support_pool is None
+            else np.union1d(support_pool, queries)
+        )
         copied = copy.copy(self)
         failed: ValueError | None = None
         # The fit warned already, of the context.
@@ -3554,6 +3701,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     self._weights_of(self._given(X)[1]),
                     y[fitting],
                     self._plan_of(blocks, kept_plan),
+                    X=_rows_of(X, fitting),
+                    groups=(
+                        None if groups is None else np.asarray(groups)[fitting]
+                    ),
                 )
             except ValueError as error:
                 failed = error
@@ -4469,6 +4620,72 @@ _PLS_FOLDS = 5
 _PLS_MIN_ROWS = 4 * _PLS_FOLDS
 
 
+def _resolve_pls_full(
+    val_spec: Any,
+    X: Any,  # noqa: GS030 - scikit-learn's X.
+    targets: _typing.FloatArray | _typing.IntArray,
+    groups: Any,
+    n_total: int,
+    seed: int,
+) -> _validation.ResolvedSplits:
+    """Resolves internal CV folds once on the full table for ``"pls"``."""
+    X_full = X if X is not None else np.zeros((n_total, 1))
+    y_full = np.asarray(targets, dtype=np.float64)
+    grp = None if groups is None else _adaptive.validate_groups(groups, n_total)
+    if val_spec is None:
+        assert grp is not None
+        n_groups = len(set(grp.tolist()))
+        if n_groups < 2:
+            raise ValueError(
+                "pls cross-validation with groups requires at least 2 distinct"
+                f" groups, got {n_groups}; call set_fit_request(groups=False)"
+                " on Tabularizer to ignore groups"
+            )
+        spec: Any = min(_PLS_FOLDS, n_groups)
+    else:
+        spec = val_spec
+    resolved = _validation.resolve_splits(
+        spec, X_full, y=y_full, groups=grp, random_state=seed
+    )
+    if resolved.provenance.kind == "separate":
+        raise ValueError(
+            "pls does not support separate (X_val, y_val) validation; pass an"
+            " internal splitter, fold count, fold pairs, or holdout"
+            " indices/mask"
+        )
+    if resolved.provenance.n_splits < 2:
+        raise ValueError(
+            "pls cross-validation requires at least 2 internal folds"
+        )
+    return resolved
+
+
+def _project_folds(
+    folds: Sequence[tuple[_typing.IntArray, _typing.IntArray]],
+    rows: npt.NDArray[np.bool_],
+    n_total: int,
+) -> tuple[tuple[_typing.IntArray, _typing.IntArray], ...]:
+    """Maps full-table ``(train, val)`` folds to a source's observed rows."""
+    if bool(rows.all()):
+        return tuple(folds)
+    pos = np.flatnonzero(rows)
+    local = np.full(n_total, -1, dtype=np.intp)
+    local[pos] = np.arange(len(pos), dtype=np.intp)
+    out: list[tuple[_typing.IntArray, _typing.IntArray]] = []
+    for tr, va in folds:
+        tr_loc = local[tr]
+        va_loc = local[va]
+        tr_loc = tr_loc[tr_loc >= 0]
+        va_loc = va_loc[va_loc >= 0]
+        if tr_loc.size == 0 or va_loc.size == 0:
+            raise ValueError(
+                "pls validation fold becomes empty after dropping rows where"
+                " the source is missing"
+            )
+        out.append((tr_loc, va_loc))
+    return tuple(out)
+
+
 def _partial_least_squares(
     standardized: _typing.FloatArray,
     y: _typing.FloatArray,
@@ -4477,6 +4694,7 @@ def _partial_least_squares(
     rng: np.random.Generator,
     *,
     observed: npt.NDArray[np.bool_] | None = None,
+    folds: Sequence[tuple[_typing.IntArray, _typing.IntArray]] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The partial least squares directions of one source that predict.
 
@@ -4498,6 +4716,8 @@ def _partial_least_squares(
         rng: The generator that shuffles the rows into folds.
         observed: Optional boolean mask marking present entries of each
             column, shape ``(n_rows, n_columns)``.
+        folds: Optional explicit ``(train, held)`` index pairs; when
+            provided, cross-validation runs even below ``_PLS_MIN_ROWS``.
 
     Returns:
         The column means, shape ``(n_columns,)``; the rotations, shape
@@ -4517,9 +4737,9 @@ def _partial_least_squares(
         centred = np.where(observed, standardized - mean, 0.0)
     target = _unit_target(y)
     gains = np.zeros(0)
-    if len(centred) >= _PLS_MIN_ROWS:
+    if folds is not None or len(centred) >= _PLS_MIN_ROWS:
         press, sizes = _cross_validated_press(
-            centred, target, n_components, eps, rng, observed=observed
+            centred, y, n_components, eps, rng, observed=observed, folds=folds
         )
         gains = _concave_slopes(_chosen_q2(press, sizes))
     found = list(itertools.islice(_nipals(centred, target, eps), len(gains)))
@@ -4610,30 +4830,32 @@ def _nipals(
 
 def _cross_validated_press(
     centred: _typing.FloatArray,
-    target: _typing.FloatArray,
+    y: _typing.FloatArray,
     n_components: int,
     eps: float,
     rng: np.random.Generator,
     *,
     observed: npt.NDArray[np.bool_] | None = None,
+    folds: Sequence[tuple[_typing.IntArray, _typing.IntArray]] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """The squared errors of PLS1 out of fold, by fold and component.
 
-    The rows are shuffled into ``min(5, n_rows)`` folds. Each fold is
-    predicted by PLS1 fitted on the other rows, which are standardized on
-    their own means and standard deviations, the held-out rows with them,
-    with ``a = 0, 1, ...`` components; with none it is predicted by the
-    other rows' mean target.
+    The rows are shuffled into ``min(5, n_rows)`` folds unless explicit
+    ``folds`` are given. Each fold is predicted by PLS1 fitted on its
+    training rows, which standardize both features and targets using the
+    training rows alone, with ``a = 0, 1, ...`` components; with none it
+    is predicted by the training rows' mean target.
 
     Args:
         centred: Centred rows of one source, shape ``(n_rows,
             n_columns)``.
-        target: Their centred targets, shape ``(n_rows,)``.
+        y: Their targets, shape ``(n_rows,)``.
         n_components: The most components.
         eps: The machine epsilon of the precision of the rows.
         rng: The generator that shuffles the rows into folds.
         observed: Optional boolean mask marking present entries of each
             column, shape ``(n_rows, n_columns)``.
+        folds: Optional explicit ``(train, held)`` index pairs.
 
     Returns:
         A tuple (press, sizes): the sum of each fold's squared errors
@@ -4643,17 +4865,36 @@ def _cross_validated_press(
         rows each fold holds out, shape ``(n_folds,)``. It costs
         ``n_folds`` fits of PLS1 on most of the rows.
     """
-    folds = [
-        _Fold.of(centred, target, held, eps, observed=observed)
-        for held in _folds(len(centred), rng)
+    if folds is None:
+        every = np.arange(len(centred))
+        pairs = [
+            (np.setdiff1d(every, held), held)
+            for held in _folds(len(centred), rng)
+        ]
+    else:
+        pairs = list(folds)
+    built = [
+        _Fold.of(centred, y, train, held, eps, observed=observed)
+        for train, held in pairs
     ]
-    press = [[fold.press() for fold in folds]]
+    # Scale residuals only at extreme target magnitudes so ordinary targets
+    # keep raw PRESS values while 1e+/-160 targets avoid float64 overflow or
+    # underflow without leaking held-out targets into fitting steps.
+    scale0 = max(
+        (
+            float(np.abs(fold.target - fold.guess).max(initial=0.0))
+            for fold in built
+        ),
+        default=0.0,
+    )
+    press_scale = scale0 if (scale0 > 1e100 or 0.0 < scale0 < 1e-100) else 1.0
+    press = [[fold.press(press_scale) for fold in built]]
     while sum(press[0]) > 0 and len(press) <= n_components:
-        moved = [fold.step() for fold in folds]
+        moved = [fold.step() for fold in built]
         if not any(moved):
             break
-        press.append([fold.press() for fold in folds])
-    sizes = np.array([len(fold.target) for fold in folds], dtype=float)
+        press.append([fold.press(press_scale) for fold in built])
+    sizes = np.array([len(fold.target) for fold in built], dtype=float)
     return np.array(press), sizes
 
 
@@ -4734,13 +4975,15 @@ class _Fold:
     """One fold of the cross-validation of PLS1, a component at a time.
 
     Attributes:
-        steps: The components of PLS1 on the other rows, from
+        steps: The components of PLS1 on the training rows, from
             :func:`_nipals`.
-        held: The held-out rows, standardized by the others' means and
-            standard deviations, shape ``(n_held, n_columns)``.
+        held: The held-out rows, standardized by the training rows' means
+            and standard deviations, shape ``(n_held, n_columns)``.
         target: Their targets, shape ``(n_held,)``.
         guess: Their predictions with the components so far, shape
             ``(n_held,)``.
+        y_scale: Positive scale factor mapping normalized NIPALS target
+            coefficients back into ``y``'s units.
         rotations: The rotation of each component so far.
         loadings: The loading of each component so far.
     """
@@ -4749,6 +4992,7 @@ class _Fold:
     held: _typing.FloatArray
     target: _typing.FloatArray
     guess: _typing.FloatArray
+    y_scale: float = 1.0
     rotations: list[_typing.FloatArray] = dataclasses.field(
         default_factory=list
     )
@@ -4758,29 +5002,32 @@ class _Fold:
     def of(
         cls,
         centred: _typing.FloatArray,
-        target: _typing.FloatArray,
+        y: _typing.FloatArray,
+        train: _typing.IntArray,
         held: _typing.IntArray,
         eps: float,
         *,
         observed: npt.NDArray[np.bool_] | None = None,
     ) -> _Fold:
-        """The fold that holds out some rows, with no component yet.
+        """The fold fitted on ``train`` and evaluating ``held``.
+
+        Both feature standardization and target centering/scaling use
+        ``train`` alone so ``y[held]`` cannot leak into fitted steps.
 
         Args:
             centred: All the rows, standardized, shape ``(n_rows,
                 n_columns)``.
-            target: Their targets, shape ``(n_rows,)``.
+            y: Their targets, shape ``(n_rows,)``.
+            train: The positions of the training rows.
             held: The positions of the rows held out.
             eps: The machine epsilon of the precision of the rows.
             observed: Optional boolean mask marking present entries of each
                 column, shape ``(n_rows, n_columns)``.
 
         Returns:
-            The fold, whose predictions are the other rows' mean target.
+            The fold, whose predictions are the training rows' mean target.
         """
-        others = np.ones(len(centred), dtype=bool)
-        others[held] = False
-        rows, values = centred[others], target[others]
+        rows, values = centred[train], y[train]
         level = float(values.mean())
         if observed is None:
             # Standardized on these rows alone, as the fit on all rows is on
@@ -4789,7 +5036,7 @@ class _Fold:
             scaled_train = (rows - mean) / scale
             scaled_held = (centred[held] - mean) / scale
         else:
-            obs_train = observed[others]
+            obs_train = observed[train]
             obs_held = observed[held]
             raw_train = np.where(obs_train, rows, np.nan)
             mean, scale, _ = _finite_moments(raw_train, eps)
@@ -4797,16 +5044,43 @@ class _Fold:
             safe_held = np.where(obs_held, centred[held], 0.0)
             scaled_train = np.where(obs_train, (safe_train - mean) / scale, 0.0)
             scaled_held = np.where(obs_held, (safe_held - mean) / scale, 0.0)
+        largest = float(np.abs(values).max(initial=0.0))
+        y_scale = 1.0
+        steps: Iterator[tuple[_typing.FloatArray, _typing.FloatArray, float]]
+        if largest == 0:
+            steps = iter(())
+        else:
+            unit = values / largest
+            _, _, varies = _finite_moments(
+                unit[:, None], float(np.finfo(float).eps)
+            )
+            if not varies[0]:
+                steps = iter(())
+            else:
+                unit_mean = float(unit.mean())
+                centred_tr = unit - unit_mean
+                peak = float(np.abs(centred_tr).max())
+                level = unit_mean * largest
+                y_scale = peak * largest
+                steps = _nipals(scaled_train, centred_tr / peak, eps)
         return cls(
-            _nipals(scaled_train, values - level, eps),
+            steps,
             scaled_held,
-            target[held],
+            y[held],
             np.full(len(held), level),
+            y_scale=y_scale,
         )
 
-    def press(self) -> float:
-        """The sum of the squared errors of the predictions so far."""
-        return float(((self.target - self.guess) ** 2).sum())
+    def press(self, scale: float = 1.0) -> float:
+        """The sum of the squared errors of the predictions so far.
+
+        Args:
+            scale: Positive divisor applied to residuals before squaring.
+
+        Returns:
+            Sum of squared scaled residuals across held-out rows.
+        """
+        return float((((self.target - self.guess) / scale) ** 2).sum())
 
     def step(self) -> bool:
         """Adds the next component; whether there was one above rounding."""
@@ -4820,7 +5094,9 @@ class _Fold:
                 rotation -= earlier * (one @ weight)
             self.rotations.append(rotation)
             self.loadings.append(loading)
-            self.guess = self.guess + (self.held @ rotation) * coefficient
+            self.guess = self.guess + (self.held @ rotation) * (
+                coefficient * self.y_scale
+            )
         return step is not None
 
 

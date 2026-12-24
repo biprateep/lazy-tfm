@@ -154,9 +154,9 @@ def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
     fit = tabularizer_lib.Tabularizer._fit_table
     widths = []
 
-    def counted(self, X, y):
+    def counted(self, X, y, groups=None):
         """The fit, which records the views' width in its output."""
-        out = fit(self, X, y)
+        out = fit(self, X, y, groups=groups)
         widths.append(sum(name.startswith("views__") for name in out))
         return out
 

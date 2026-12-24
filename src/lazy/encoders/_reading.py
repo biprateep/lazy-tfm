@@ -79,6 +79,7 @@ class Reading(tabularizer.Tabularizer):
         random_state: int | None,
         embedded: Mapping[Hashable, Sequence[str]],
         groups: tuple[tuple[Hashable, ...], ...] | None = None,
+        validation: Any = None,
     ) -> None:
         super().__init__(
             columns,
@@ -91,6 +92,7 @@ class Reading(tabularizer.Tabularizer):
             remainder=remainder,
             categorical_encoder=categorical_encoder,
             random_state=random_state,
+            validation=validation,
         )
         self.embedded = embedded
         self.groups = groups
@@ -119,12 +121,15 @@ class Reading(tabularizer.Tabularizer):
             and _drops(self.remainder_)
         )
 
-    def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
+    def _fit_table(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: Any, y: Any, groups: Any = None
+    ) -> pd.DataFrame:
         """Fits on the columns it is given; noise if there is none.
 
         Args:
             X: The table, as :func:`embed` gives it.
             y: The targets, as the Tabularizer's ``_fit_table`` takes them.
+            groups: Optional group labels forwarded to the Tabularizer.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -168,7 +173,7 @@ class Reading(tabularizer.Tabularizer):
             self._table_positions = None
             table = frame.iloc[:, :0]
         else:
-            table = super()._fit_table(X, y)
+            table = super()._fit_table(X, y, groups=groups)
         self._noise_rng = np.random.default_rng(0)
         return self._noise_if_empty(table)
 

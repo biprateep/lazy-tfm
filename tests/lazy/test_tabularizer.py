@@ -1075,19 +1075,18 @@ def test_partial_least_squares_is_scikit_learns_on_the_standardized_rows(
     )
     # The squared errors out of fold, on the same folds, each fit on rows
     # standardized on their own, and the gains they give.
-    target = tabularizer._unit_target(y)
     got, sizes = tabularizer._cross_validated_press(
-        rows - rows.mean(axis=0), target, 8, eps, np.random.default_rng(9)
+        rows - rows.mean(axis=0), y, 8, eps, np.random.default_rng(9)
     )
     folds = tabularizer._folds(n_rows, np.random.default_rng(9))
-    want = _press(rows, target, folds, len(got) - 1)
+    want = _press(rows, y, folds, len(got) - 1)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-10)
     np.testing.assert_array_equal(sizes, [len(held) for held in folds])
     chosen = tabularizer._chosen_q2(got, sizes)
     np.testing.assert_array_equal(gains, tabularizer._concave_slopes(chosen))
     if tails is not None:
         # Heavy tails: the scale of all the rows is not each fold's.
-        unscaled = _press(rows, target, folds, len(got) - 1, scale=False)
+        unscaled = _press(rows, y, folds, len(got) - 1, scale=False)
         assert np.abs(unscaled - want).max() > 1e-3
 
 

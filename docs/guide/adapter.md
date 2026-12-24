@@ -364,6 +364,21 @@ model's context. `LazyPipeline.provenance_` records `kept_` under
 `"trained"`, by the step's name. A module has no floor: its best step is
 kept, step 0 is the module as given, and all of $V$ chooses its step.
 
+Pass `validation` on `Tabularizer` (not on `AdaptiveReducer`) and optional
+`groups` to honor grouped or chronological validation splits. An adaptive
+reducer uses **only the last fold** of `validation` and trains once, so
+passing `validation=5` still trains one network, not five. `Tabularizer`
+requests `groups` by default under scikit-learn metadata routing, so grouped
+searches propagate `groups` automatically with no extra `set_fit_request`
+call; explicit `tabularizer__groups=` also works. Leaving `validation=None`
+and `groups=None` preserves the default random split from `random_state`. The
+final resolved fold supplies the training and held-out pools, which are split
+into `(support, queries)` and `(choosing, deciding)` with zero group overlap
+and chronological ordering when applicable; separate `(X_val, y_val)` pairs are
+rejected with `ValueError`. After fitting, `tab.split_provenance_` records the
+resolved `SplitProvenance`. `random_state` still seeds sub-splits, episodes,
+dropout, and step-0 weights while a splitter's own seed governs its outer fold.
+
 A kept network's model reads, as its context, the support rows and the
 validation queries, whose columns the network was never fitted to, and not the
 training queries; a kept default's reads every row, as does a network kept at
