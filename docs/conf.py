@@ -224,6 +224,7 @@ TUTORIAL_ORDER = [
     "skewed_targets",
     "discrete_targets",
     "messy_inputs",
+    "encoders",
     "choosing_a_model",
     "ensembles",
     "tuning",
