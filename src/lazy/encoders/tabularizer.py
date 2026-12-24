@@ -1288,9 +1288,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if kept is None
                 else _table_encoders(kept, self.categorical_encoder)
             )
-            self._table_encoder_categories = _table_encoder_categories(
-                kept, self.table_encoders_
-            )
+            self._table_encoder_categories = _table_encoder_categories(kept)
             with _unseen.suppress():
                 others = self._others(rest)
             seen_labels: dict[str, Hashable] = {}
@@ -4443,7 +4441,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :meth:`_reduced` reads none of them, unless ``every``.
         """
         # A table that passes unchanged is not read as numbers.
-        if not (self.table_numeric_ or self.table_encoders_):
+        stored_cats = getattr(self, "_table_encoder_categories", None)
+        if not (self.table_numeric_ or self.table_encoders_ or stored_cats):
             return np.empty((len(rest), 0))
         if self._selects_table() and not every:
             # The reduction reads none of a selected table's columns, so
@@ -4460,11 +4459,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         parts = [numeric.to_numpy(dtype=np.float64)]
         check_unseen = not _unseen.is_suppressed()
-        stored_cats = getattr(self, "_table_encoder_categories", None)
+        encoded_positions: set[int] = set()
         encoded_unseen: list[
             tuple[int, str, pd.Series, pd.Index, pd.Index | None]
         ] = []
         for position, encoder, width in self.table_encoders_:
+            encoded_positions.add(position)
             values = kept.iloc[:, [position]]
             missing = values.iloc[:, 0].isna().to_numpy()
             # A missing category is NaN in its columns, which then read
@@ -4494,8 +4494,25 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                             )
                         )
             parts.append(block)
+        if check_unseen and stored_cats:
+            for position, (found, declared) in stored_cats.items():
+                if position in encoded_positions or position >= kept.shape[1]:
+                    continue
+                series = kept.iloc[:, position]
+                if not series.isna().all():
+                    encoded_unseen.append(
+                        (
+                            position,
+                            str(kept.columns[position]),
+                            series,
+                            found,
+                            declared,
+                        )
+                    )
         if encoded_unseen:
             _unseen.check_encoded_categoricals(encoded_unseen)
+        if not (self.table_numeric_ or self.table_encoders_):
+            return np.empty((len(rest), 0))
         return np.hstack(parts)
 
     def _spread(self, n_tabular: int) -> _typing.FloatArray:
@@ -6265,13 +6282,13 @@ def _table_encoders(
 
 def _table_encoder_categories(
     kept: pd.DataFrame | None,
-    encoders: Sequence[tuple[int, Any, int]],
 ) -> dict[int, tuple[pd.Index, pd.Index | None]]:
-    """Records fit-time present and declared categories for encoded columns."""
-    if kept is None or not encoders:
+    """Records fit-time present and declared categories for table columns."""
+    if kept is None:
         return {}
+    numeric = set(_numeric_positions(kept))
     out: dict[int, tuple[pd.Index, pd.Index | None]] = {}
-    for position, _, _ in encoders:
+    for position in (k for k in range(kept.shape[1]) if k not in numeric):
         series = kept.iloc[:, position]
         if isinstance(series.dtype, pd.CategoricalDtype):
             found = series.cat.remove_unused_categories().cat.categories
