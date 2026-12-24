@@ -81,7 +81,7 @@ def setup(*backends: str, root: pathlib.Path | None = None) -> dict[str, str]:
     import torch  # noqa: PLC0415 - every backend's extra installs it.
 
     commit = subprocess.run(
-        ["git", "describe", "--always", "--dirty"],
+        ["git", "describe", "--always", "--dirty", "--abbrev=40"],
         capture_output=True,
         text=True,
         check=False,
@@ -678,18 +678,25 @@ def paired_bootstrap_ci(
     *,
     n_boot: int = 10_000,
     seed: int = 0,
+    alpha: float = 0.05,
 ) -> tuple[float, float]:
-    """Computes a 95% percentile bootstrap CI for the mean of 1-D values.
+    """Computes a ``(1 - alpha)`` percentile bootstrap CI for the 1-D mean.
 
     Args:
         values: 1-D array of finite paired differences or log ratios.
         n_boot: Number of bootstrap resamples.
         seed: Explicit NumPy RNG seed.
+        alpha: Two-sided significance level in ``(0, 1)``.
 
     Returns:
-        ``(low, high)`` 2.5th and 97.5th percentiles, or ``(nan, nan)`` if
-        no finite values are given.
+        ``(low, high)`` ``alpha / 2`` and ``1 - alpha / 2`` percentiles, or
+        ``(nan, nan)`` if no finite values are given.
+
+    Raises:
+        ValueError: If ``alpha`` is not strictly between 0 and 1.
     """
+    if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}")
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     if arr.size == 0:
@@ -697,7 +704,7 @@ def paired_bootstrap_ci(
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
     means = arr[idx].mean(axis=1)
-    low, high = np.quantile(means, [0.025, 0.975])
+    low, high = np.quantile(means, [alpha / 2.0, 1.0 - alpha / 2.0])
     return float(low), float(high)
 
 
