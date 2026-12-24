@@ -1546,3 +1546,146 @@ def test_pipeline_memory_cache_hit_preserves_groups(
         assert prov.grouped == provenances[0].grouped
         assert prov.chronological == provenances[0].chronological
         assert prov.random_state == provenances[0].random_state
+
+
+@pytest.mark.parametrize("cv_kind", ["kfold", "timeseries"])
+def test_ensemble_adaptive_pipeline_role_isolation(
+    monkeypatch: pytest.MonkeyPatch, cv_kind: str
+) -> None:
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=100, seed=23)
+    outer_train = np.arange(80)
+    outer_test = np.arange(80, 100)
+    outer_test_set = frozenset(int(i) for i in outer_test)
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    cv: Any = (
+        model_selection.KFold(n_splits=2, shuffle=False)
+        if cv_kind == "kfold"
+        else model_selection.TimeSeriesSplit(n_splits=2)
+    )
+    expected_folds = [
+        frozenset(int(i) for i in tr)
+        for tr, _ in cv.split(X.iloc[outer_train], y[outer_train])
+    ]
+    full_train_set = frozenset(int(i) for i in outer_train)
+
+    pipe_a = _make_pipeline(
+        n_steps=1,
+        validate_first=1,
+        hidden=6,
+        random_state=0,
+        validation=model_selection.KFold(n_splits=2, shuffle=False),
+    )
+    pipe_b = _make_pipeline(
+        n_steps=1,
+        validate_first=1,
+        hidden=8,
+        random_state=1,
+        validation=model_selection.KFold(n_splits=2, shuffle=False),
+    )
+    ens = lazy.LazyEnsembleModel(
+        [pipe_a, pipe_b],
+        pooling="linear",
+        weights="auto",
+        validation=cv,
+    )
+    ens.fit(X.iloc[outer_train], y[outer_train])
+
+    # 2 full fits + 2 members * 2 folds = 6 adaptive fits.
+    assert len(trace.split_parts) == 6
+    seen_full = 0
+    seen_folds = 0
+    for parts in trace.split_parts:
+        union = frozenset().union(*parts)
+        assert (union & outer_test_set) == set()
+        for i in range(4):
+            assert parts[i]
+            for j in range(i + 1, 4):
+                assert (parts[i] & parts[j]) == set()
+        if union == full_train_set:
+            seen_full += 1
+        else:
+            assert union in expected_folds
+            seen_folds += 1
+    assert seen_full == 2
+    assert seen_folds == 4
+    meta = ens.provenance_["weight_learning"]["split"]
+    if cv_kind == "timeseries":
+        assert meta["chronological"] is True
+        assert meta["n_uncovered"] > 0
+
+
+@pytest.mark.parametrize("via_grid", [False, True])
+def test_ensemble_grouped_adaptive_pipeline_zero_group_overlap(
+    monkeypatch: pytest.MonkeyPatch, via_grid: bool
+) -> None:
+    fakes.install("tabpfn", monkeypatch)
+    # 20 distinct groups of 8 rows so 3 nested 2-way GroupKFold splits still
+    # leave >= 4 distinct groups for AdaptiveReducer's 4-way split.
+    X, y, _ = _make_dataset(n_rows=160, seed=29)
+    groups = np.repeat(np.arange(20), 8)
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    internal = model_selection.GroupKFold(n_splits=2)
+    ens_cv = model_selection.GroupKFold(n_splits=2)
+    pipe_a = _make_pipeline(
+        n_steps=1,
+        validate_first=1,
+        hidden=6,
+        random_state=0,
+        validation=internal,
+    )
+    pipe_b = _make_pipeline(
+        n_steps=1,
+        validate_first=1,
+        hidden=8,
+        random_state=1,
+        validation=internal,
+    )
+    ens = lazy.LazyEnsembleModel(
+        [pipe_a, pipe_b],
+        pooling="linear",
+        weights="auto",
+        validation=ens_cv,
+    )
+
+    if via_grid:
+        outer_train = np.arange(128)
+        outer_test_set = frozenset(range(128, 160))
+        with sklearn.config_context(enable_metadata_routing=True):
+            search = model_selection.GridSearchCV(
+                ens,
+                param_grid={"pooling": ["linear"]},
+                cv=model_selection.GroupKFold(n_splits=2),
+                scoring=metrics.density_scorer("auto"),
+                refit=True,
+            )
+            search.fit(
+                X.iloc[outer_train],
+                y[outer_train],
+                groups=groups[outer_train],
+            )
+        fitted = search.best_estimator_
+        assert len(trace.split_parts) == 3 * 6
+        for parts in trace.split_parts:
+            assert (frozenset().union(*parts) & outer_test_set) == set()
+    else:
+        ens.fit(X, y, groups=groups)
+        fitted = ens
+        assert len(trace.split_parts) == 6
+
+    for parts in trace.split_parts:
+        part_groups = [
+            frozenset(int(groups[i]) for i in part) for part in parts
+        ]
+        for i in range(4):
+            assert parts[i]
+            for j in range(i + 1, 4):
+                assert (part_groups[i] & part_groups[j]) == set()
+    assert fitted.provenance_["weight_learning"]["split"]["grouped"] is True
+    for est in fitted.estimators_:
+        prov = est[0].split_provenance_
+        assert prov is not None
+        assert prov.grouped is True
+        assert prov.splitter_name == "GroupKFold"

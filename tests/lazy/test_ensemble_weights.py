@@ -5,12 +5,19 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import math
+import pickle
 
 import numpy as np
 import pandas as pd
 import pytest
 from scipy import optimize
 from scipy import stats
+import sklearn
+from sklearn import base as sklearn_base
+from sklearn import model_selection
+from sklearn import preprocessing
 
 import lazy
 from lazy import base
@@ -883,17 +890,33 @@ def test_shrinkage_single_member_single_row_and_single_class():
     d1 = _hist_from_gaussians(edges, y + 1.0, 1.2)
     r0 = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=0.0)
     r_s = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=0.4)
-    expected_w = 0.6 * r0.weights + 0.4 * np.array([0.5, 0.5])
+    gram = _pool_weights._linear_crps_native_gram([d0, d1], y)
+    pen_c = 0.4 * r0.equal_loss
+    w0_exact = float(
+        np.clip(
+            (gram[1, 1] - gram[0, 1] + pen_c)
+            / (gram[0, 0] + gram[1, 1] - 2.0 * gram[0, 1] + 2.0 * pen_c),
+            0.0,
+            1.0,
+        )
+    )
+    expected_w = np.array([w0_exact, 1.0 - w0_exact], dtype=np.float64)
     np.testing.assert_allclose(r_s.weights, expected_w, atol=1e-12)
+    assert r_s.shrinkage == 0.4
     mix_s = distributions.MixtureDistribution([d0, d1], r_s.weights)
     np.testing.assert_allclose(
         r_s.loss, float(mix_s.crps(y).mean()), atol=1e-12
     )
     np.testing.assert_allclose(r_s.equal_loss, r0.equal_loss, atol=1e-12)
 
-    r1 = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=1.0)
-    np.testing.assert_allclose(r1.weights, [0.5, 0.5], atol=1e-15)
-    np.testing.assert_allclose(r1.loss, r1.equal_loss, atol=1e-15)
+    r_inf = lazy.optimize_weights(
+        [d0, d1], y, pooling="linear", shrinkage=math.inf
+    )
+    np.testing.assert_allclose(r_inf.weights, [0.5, 0.5], atol=1e-15)
+    assert r_inf.n_iter == 0
+    assert r_inf.converged is True
+    assert math.isinf(r_inf.shrinkage)
+    np.testing.assert_allclose(r_inf.loss, r_inf.equal_loss, atol=1e-15)
 
     # Single member (M = 1).
     solo = lazy.optimize_weights([d0], y, pooling="linear")
@@ -1052,11 +1075,15 @@ def test_invalid_inputs_and_unsupported_combinations():
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=-0.1)
     with pytest.raises(ValueError, match="shrinkage"):
-        lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=1.1)
+        lazy.optimize_weights(
+            [d_cont], y, pooling="linear", shrinkage=-math.inf
+        )
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=np.nan)
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=True)
+    with pytest.raises(ValueError, match="shrinkage"):
+        lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage="0.5")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ordered=True"):
         lazy.optimize_weights([d_cont], y, pooling="linear", ordered=True)
     with pytest.raises(ValueError, match="unseen"):
@@ -1194,3 +1221,2090 @@ def test_zero_loss_scale_zero_returns_uniform():
     assert res_r.loss == 0.0
     assert res_r.n_iter == 0
     assert res_r.converged is True
+
+
+# -- LazyEnsembleModel integration tests (750-2) -----------------------------
+
+
+class _CountingGaussian(base.BaseDensityRegressor):
+    """Fake estimator recording fits and optionally varying histogram edges."""
+
+    _fit_log: dict[str, list[np.ndarray]] | None = None
+
+    def __init__(
+        self,
+        offset: float = 0.0,
+        scale: float = 1.0,
+        vary_edges: bool = False,
+        with_atom: bool = False,
+        tag: str = "",
+    ):
+        self.offset = offset
+        self.scale = scale
+        self.vary_edges = vary_edges
+        self.with_atom = with_atom
+        self.tag = tag
+
+    def _fit(self, X, y):
+        if self._fit_log is not None:
+            self._fit_log.setdefault(self.tag, []).append(
+                X.iloc[:, 0].to_numpy(copy=True)
+            )
+        if self.vary_edges:
+            lo = float(np.min(y)) - 3.0
+            hi = float(np.max(y)) + 3.0
+            edges = np.linspace(lo, hi, 41)
+            if self.with_atom:
+                atom = round(float(np.median(y)), 3)
+                edges = np.sort(np.concatenate([edges, [atom, atom]]))
+            self.native_grid_ = grid_lib.Grid.linear(
+                lo, hi, 40, normalization="histogram"
+            )
+            self._edges_ = edges
+        else:
+            self.native_grid_ = grid_lib.Grid.linear(
+                -6.0, 6.0, 80, normalization="histogram"
+            )
+            self._edges_ = self.native_grid_.edges
+
+    def _predict_distribution(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        means = self.offset + frame.iloc[:, 0].to_numpy(dtype=float)
+        if not self.with_atom:
+            return _hist_from_gaussians(self._edges_, means, self.scale)
+        edges = self._edges_
+        cdf = stats.norm.cdf(edges[None, :], means[:, None], self.scale)
+        masses = np.diff(cdf, axis=1)
+        atom_idx = int(np.flatnonzero(np.diff(edges) == 0.0)[0])
+        masses[:, atom_idx] = 0.1
+        masses /= masses.sum(axis=1, keepdims=True)
+        return distributions.HistogramDistribution(edges, masses)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
+class _CountingQuantile(base.BaseDensityRegressor):
+    """Fake estimator returning QuantileDistributions with varying levels."""
+
+    def __init__(
+        self,
+        offset: float = 0.0,
+        scale: float = 1.0,
+        vary_levels: bool = False,
+    ):
+        self.offset = offset
+        self.scale = scale
+        self.vary_levels = vary_levels
+
+    def _fit(self, X, y):
+        self.native_grid_ = grid_lib.Grid.linear(
+            -6.0, 6.0, 80, normalization="histogram"
+        )
+        n_q = 9 + (len(y) % 4) if self.vary_levels else 11
+        self._quants_ = np.linspace(0.05, 0.95, n_q)
+
+    def _predict_distribution(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        means = self.offset + frame.iloc[:, 0].to_numpy(dtype=float)
+        return _quant_from_gaussians(self._quants_, means, self.scale)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
+class _CountingClassifier(base.BaseDensityRegressor):
+    """Fake classifier recording fits and seen training rows."""
+
+    _fit_log: dict[str, list[np.ndarray]] | None = None
+
+    def __init__(
+        self,
+        proba_by_key: dict[int, np.ndarray],
+        classes: list[str],
+        tag: str = "",
+    ):
+        self.proba_by_key = proba_by_key
+        self.classes = classes
+        self.tag = tag
+
+    def _fit(self, X, y):
+        raise NotImplementedError("classification only")
+
+    def _predict_pdf(self, X, grid):
+        raise NotImplementedError("classification only")
+
+    def _fit_classes(self, X, y):
+        del y
+        if self._fit_log is not None:
+            self._fit_log.setdefault(self.tag, []).append(
+                X.iloc[:, 0].to_numpy(copy=True)
+            )
+
+    def _predict_class_proba(self, X):
+        keys = X.iloc[:, 0].to_numpy(dtype=int)
+        return np.stack([self.proba_by_key[int(k)] for k in keys], axis=0)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric", "quantile"])
+def test_ensemble_auto_weights_separate_val_matches_oracle_single_fit(
+    pooling, monkeypatch
+):
+    rng = np.random.default_rng(21)
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=40)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=40)
+    X_va = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=25)})
+    y_va = X_va["x"].to_numpy() + 0.1 + rng.normal(0.0, 0.4, size=25)
+
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", log)
+    m0 = _CountingGaussian(offset=0.1, scale=0.6, tag="m0")
+    m1 = _CountingGaussian(offset=-0.8, scale=1.2, tag="m1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling=pooling, weights="auto", validation=(X_va, y_va)
+    )
+    ens.fit(X_tr, y_tr)
+
+    # Separate validation fits each member exactly once (no refits).
+    assert len(log["m0"]) == 1 and len(log["m1"]) == 1
+    assert len(log["m0"][0]) == 40 and len(log["m1"][0]) == 40
+
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    opt_grid = None if pooling == "linear" else ens.native_grid_
+    ref = lazy.optimize_weights(
+        forecasts, y_va, pooling=pooling, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    X_te = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=10)})
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6),
+            _CountingGaussian(offset=-0.8, scale=1.2),
+        ],
+        pooling=pooling,
+        weights=ref.weights,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
+    meta = ens.provenance_["weight_learning"]
+    assert meta["mode"] == "auto"
+    assert meta["objective"] == ref.objective
+    assert meta["n_rows"] == 25
+    assert meta["converged"] is True
+    assert meta["split"]["kind"] == "separate"
+    assert meta["split"]["n_splits"] == 0
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_ensemble_auto_weights_classification_matches_oracle(
+    ordered, pooling, monkeypatch
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(31)
+    n_tr, n_va = 30, 18
+    p0: dict[int, np.ndarray] = {}
+    p1: dict[int, np.ndarray] = {}
+    y_all = rng.integers(0, 3, size=n_tr + n_va)
+    for idx in range(n_tr + n_va):
+        onehot = np.eye(3)[y_all[idx]]
+        p0[idx] = 0.75 * onehot + 0.25 / 3.0
+        p1[idx] = 0.35 * onehot + 0.65 / 3.0
+    X_tr = pd.DataFrame({"k": np.arange(n_tr)})
+    X_va = pd.DataFrame({"k": np.arange(n_tr, n_tr + n_va)})
+    y_tr = pd.Categorical.from_codes(
+        y_all[:n_tr], categories=classes, ordered=ordered
+    )
+    y_va = pd.Categorical.from_codes(
+        y_all[n_tr:], categories=classes, ordered=ordered
+    )
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log)
+    m0 = _CountingClassifier(p0, classes, tag="c0")
+    m1 = _CountingClassifier(p1, classes, tag="c1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=(X_va, y_va),
+        task="classification",
+    )
+    ens.fit(X_tr, y_tr)
+    assert len(log["c0"]) == 1 and len(log["c1"]) == 1
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    ref = lazy.optimize_weights(
+        forecasts, np.asarray(y_va), pooling=pooling, ordered=ordered
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    X_te = X_va.iloc[:6]
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(p0, classes),
+            _CountingClassifier(p1, classes),
+        ],
+        pooling=pooling,
+        weights=ref.weights,
+        task="classification",
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
+    expected_obj = (
+        "log_loss"
+        if pooling == "geometric"
+        else ("rps" if ordered else "brier")
+    )
+    assert ens.provenance_["weight_learning"]["objective"] == expected_obj
+
+
+def test_ensemble_oof_varying_histogram_bins_with_atoms_and_quantile_levels():
+    rng = np.random.default_rng(41)
+    n = 36
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    folds = [
+        (np.arange(12, n), np.arange(0, 12)),
+        (
+            np.concatenate([np.arange(0, 12), np.arange(24, n)]),
+            np.arange(12, 24),
+        ),
+        (np.arange(0, 24), np.arange(24, n)),
+    ]
+    # Varying histogram edges including repeated atom edge.
+    m0 = _CountingGaussian(
+        offset=0.1, scale=0.6, vary_edges=True, with_atom=True
+    )
+    m1 = _CountingGaussian(
+        offset=-0.7, scale=1.1, vary_edges=True, with_atom=False
+    )
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=folds
+    )
+    ens.fit(X, y)
+
+    # Independent standalone OOF reconstruction using exact union edges.
+    d0_parts, d1_parts = [], []
+    for tr, va in folds:
+        f0 = _CountingGaussian(
+            offset=0.1, scale=0.6, vary_edges=True, with_atom=True
+        ).fit(X.iloc[tr], y[tr])
+        f1 = _CountingGaussian(
+            offset=-0.7, scale=1.1, vary_edges=True, with_atom=False
+        ).fit(X.iloc[tr], y[tr])
+        d0_parts.append(f0.predict_distribution(X.iloc[va]))
+        d1_parts.append(f1.predict_distribution(X.iloc[va]))
+    u0 = ensemble._union_edges(d0_parts)
+    u1 = ensemble._union_edges(d1_parts)
+    assert np.any(np.diff(u0) == 0.0)
+    d0_all = distributions.concatenate([d.histogramize(u0) for d in d0_parts])
+    d1_all = distributions.concatenate([d.histogramize(u1) for d in d1_parts])
+    ref = lazy.optimize_weights([d0_all, d1_all], y, pooling="linear")
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+
+    # Varying QuantileDistribution levels across folds.
+    q0 = _CountingQuantile(offset=0.05, scale=0.6, vary_levels=True)
+    q1 = _CountingQuantile(offset=-0.8, scale=1.2, vary_levels=True)
+    ens_q = ensemble.LazyEnsembleModel(
+        [q0, q1], pooling="linear", weights="auto", validation=folds
+    )
+    ens_q.fit(X, y)
+    assert ens_q.provenance_["weight_learning"]["converged"] is True
+    assert ens_q.weights_[0] > ens_q.weights_[1]
+
+
+def test_ensemble_oof_fallback_when_union_exceeds_limit(monkeypatch):
+    rng = np.random.default_rng(43)
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=24)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.4, size=24)
+    folds = [
+        (np.arange(12, 24), np.arange(0, 12)),
+        (np.arange(0, 12), np.arange(12, 24)),
+    ]
+    monkeypatch.setattr(ensemble, "_EXACT_PPF_MAX_EDGES", 5)
+    m0 = _CountingGaussian(offset=0.1, scale=0.6, vary_edges=True)
+    m1 = _CountingGaussian(offset=-0.6, scale=1.0, vary_edges=True)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=folds
+    )
+    ens.fit(X, y)
+    assert np.isclose(ens.weights_.sum(), 1.0, atol=1e-15)
+    assert ens.provenance_["weight_learning"]["converged"] is True
+
+
+def test_ensemble_timeseries_split_uses_only_covered_rows():
+    rng = np.random.default_rng(51)
+    n = 40
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    tscv = model_selection.TimeSeriesSplit(n_splits=3)
+    folds = list(tscv.split(X, y))
+    covered = np.unique(np.concatenate([va for _, va in folds]))
+    assert covered.size < n
+
+    m0 = _CountingGaussian(offset=0.1, scale=0.6)
+    m1 = _CountingGaussian(offset=-0.8, scale=1.1)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=tscv
+    )
+    ens.fit(X, y)
+    split_meta = ens.provenance_["weight_learning"]["split"]
+    assert split_meta["chronological"] is True
+    assert split_meta["n_covered"] == int(covered.size)
+    assert split_meta["n_uncovered"] == int(n - covered.size)
+    assert ens.provenance_["weight_learning"]["n_rows"] == int(covered.size)
+
+    d0 = distributions.concatenate(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )
+    d1 = distributions.concatenate(
+        [
+            _CountingGaussian(offset=-0.8, scale=1.1)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )
+    ref = lazy.optimize_weights([d0, d1], y[covered], pooling="linear")
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+
+
+def test_ensemble_callable_weight_strategy_and_group_kfold(monkeypatch):
+    rng = np.random.default_rng(61)
+    n = 36
+    X = pd.DataFrame({"x": np.arange(n, dtype=float)})
+    y = rng.normal(0.0, 1.0, size=n)
+    groups = np.arange(n) % 6
+    seen_args: list[tuple[list[str], int]] = []
+
+    def strategy(forecasts, y_eval):
+        seen_args.append((list(forecasts), int(len(y_eval))))
+        return [3.0, 1.0]
+
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", log)
+    m0 = _CountingGaussian(offset=0.0, scale=0.7, tag="m0")
+    m1 = _CountingGaussian(offset=0.5, scale=1.0, tag="m1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights=strategy, validation=3
+    )
+    ens.fit(X, y, groups=groups)
+    np.testing.assert_allclose(ens.weights_, [0.75, 0.25], atol=1e-15)
+    assert seen_args == [(list(ens.named_estimators_), n)]
+    assert ens.provenance_["weight_learning"]["mode"] == "callable"
+    assert ens.provenance_["weight_learning"]["split"]["grouped"] is True
+    # 1 full fit + 3 fold fits per member.
+    assert len(log["m0"]) == 4 and len(log["m1"]) == 4
+    # Full fit saw all rows; fold fits saw strict subsets with group separation.
+    assert len(log["m0"][0]) == n
+    for tr_x in log["m0"][1:]:
+        tr_idx = tr_x.astype(int)
+        va_idx = np.setdiff1d(np.arange(n), tr_idx)
+        assert not (set(groups[tr_idx]) & set(groups[va_idx]))
+
+
+def test_ensemble_defaults_identity_single_member_and_errors(monkeypatch):
+    rng = np.random.default_rng(71)
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=24)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=24)
+    m0 = _CountingGaussian(offset=0.0, scale=0.7)
+    m1 = _CountingGaussian(offset=0.4, scale=1.0)
+
+    # Default weights=None and fixed weights keep provenance unchanged.
+    ens_eq = ensemble.LazyEnsembleModel([m0, m1], pooling="linear").fit(X, y)
+    np.testing.assert_allclose(ens_eq.weights_, [0.5, 0.5], atol=0.0)
+    assert "weight_learning" not in ens_eq.provenance_
+    ens_fx = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights=[2.0, 6.0]
+    ).fit(X, y)
+    np.testing.assert_allclose(ens_fx.weights_, [0.25, 0.75], atol=0.0)
+    assert "weight_learning" not in ens_fx.provenance_
+
+    # Single member with weights="auto" skips K-fold refits.
+    single_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", single_log)
+    ens_one = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(tag="only")],
+        pooling="linear",
+        weights="auto",
+        validation=4,
+    ).fit(X, y)
+    assert len(single_log["only"]) == 1
+    np.testing.assert_allclose(ens_one.weights_, [1.0], atol=0.0)
+    assert ens_one.provenance_["weight_learning"]["skipped"] == "single_member"
+
+    # Constant target does not crash with learned weights.
+    y_const = np.full(len(X), 3.0)
+    ens_c = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.0), _CountingGaussian(offset=1.0)],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+    ).fit(X, y_const)
+    assert np.isclose(ens_c.weights_.sum(), 1.0, atol=1e-15)
+
+    # Early errors leave fit_count == 0.
+    err_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", err_log)
+    bad_cases = [
+        dict(weights="bogus"),
+        dict(weights="auto", weight_objective="brier"),
+        dict(weights="auto", validation=1),
+        dict(
+            weights="auto",
+            validation=[
+                (np.arange(0, 12), np.arange(12, 24)),
+                (np.arange(14, 24), np.arange(0, 14)),
+            ],
+        ),
+        dict(weights="auto", validation=(X.iloc[:5], y[:4])),
+        dict(weights="auto", validation=(pd.DataFrame({"z": [1.0]}), [1.0])),
+    ]
+    for kwargs in bad_cases:
+        bad = ensemble.LazyEnsembleModel(
+            [
+                _CountingGaussian(tag="bad"),
+                _CountingGaussian(tag="bad"),
+            ],
+            pooling="linear",
+            **kwargs,
+        )
+        with pytest.raises(ValueError):
+            bad.fit(X, y)
+    assert err_log == {}
+
+    # Unseen class label in separate validation fails before any member fits.
+    cls_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", cls_log)
+    classes = ["a", "b"]
+    probas = {i: np.array([0.7, 0.3]) for i in range(6)}
+    Xc = pd.DataFrame({"k": np.arange(6)})
+    yc = np.array(["a", "b", "a", "b", "a", "b"])
+    bad_cls = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas, classes, tag="bad_c"),
+            _CountingClassifier(probas, classes, tag="bad_c"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(Xc.iloc[:2], np.array(["a", "unseen"])),
+        task="classification",
+    )
+    with pytest.raises(ValueError):
+        bad_cls.fit(Xc, yc)
+    assert cls_log == {}
+
+
+def test_ensemble_clone_params_and_legacy_pickle():
+    ens = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.2)],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+        weight_objective="crps",
+    )
+    params = ens.get_params(deep=False)
+    assert params["validation"] == 3
+    assert params["weight_objective"] == "crps"
+    cloned = sklearn_base.clone(ens)
+    assert cloned.validation == 3
+    assert cloned.weight_objective == "crps"
+    cloned.set_params(validation=4, weight_objective="nll")
+    assert cloned.validation == 4
+    assert cloned.weight_objective == "nll"
+
+    X = pd.DataFrame({"x": np.linspace(-1.0, 1.0, 10)})
+    y = X["x"].to_numpy()
+    fitted = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.2)],
+        pooling="linear",
+    ).fit(X, y)
+    state = fitted.__dict__.copy()
+    state.pop("validation")
+    state.pop("weight_objective")
+    raw = pickle.dumps(fitted)
+    restored = pickle.loads(raw)
+    restored.__setstate__(state)
+    assert restored.validation == 5
+    assert restored.weight_objective == "auto"
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric", "quantile"])
+def test_ensemble_oof_regression_predictions_match_standalone(pooling):
+    rng = np.random.default_rng(81)
+    n = 45
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    X_te = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=12)})
+    folds = list(
+        model_selection.KFold(n_splits=3, shuffle=True, random_state=0).split(
+            X_tr, y_tr
+        )
+    )
+    m0: base.BaseDensityRegressor = (
+        _CountingQuantile(offset=0.1, scale=0.6)
+        if pooling == "geometric"
+        else _CountingGaussian(offset=0.1, scale=0.6)
+    )
+    m1: base.BaseDensityRegressor = _CountingGaussian(offset=-0.7, scale=1.1)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        random_state=0,
+    ).fit(X_tr, y_tr)
+
+    d0_parts, d1_parts = [], []
+    all_va = np.concatenate([va for _, va in folds])
+    order = np.argsort(all_va)
+    for tr, va in folds:
+        f0 = sklearn_base.clone(m0).fit(X_tr.iloc[tr], y_tr[tr])
+        f1 = sklearn_base.clone(m1).fit(X_tr.iloc[tr], y_tr[tr])
+        d0_parts.append(f0.predict_distribution(X_tr.iloc[va]))
+        d1_parts.append(f1.predict_distribution(X_tr.iloc[va]))
+    d0 = distributions.concatenate(d0_parts)[order]
+    d1 = distributions.concatenate(d1_parts)[order]
+    all_grid = ensemble._pool_grid(
+        ens.y_range_,
+        [ensemble._member_grid(est) for est in ens.estimators_],
+        ens.pool_bins,
+    )
+    opt_grid = None if pooling == "linear" else all_grid
+    ref = lazy.optimize_weights(
+        [d0, d1], y_tr, pooling=pooling, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling=pooling, weights=ref.weights, random_state=0
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_ensemble_oof_classification_predictions_match_standalone(
+    ordered, pooling, grouped
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(83)
+    n = 36
+    groups = np.arange(n) % 6 if grouped else None
+    y_codes = np.arange(n) % 3
+    rng.shuffle(y_codes)
+    p0: dict[int, np.ndarray] = {}
+    p1: dict[int, np.ndarray] = {}
+    for idx in range(n):
+        oh = np.eye(3)[y_codes[idx]]
+        p0[idx] = 0.72 * oh + 0.28 / 3.0
+        p1[idx] = 0.30 * oh + 0.70 / 3.0
+    X = pd.DataFrame({"k": np.arange(n)})
+    y = pd.Categorical.from_codes(y_codes, categories=classes, ordered=ordered)
+    m0 = _CountingClassifier(p0, classes)
+    m1 = _CountingClassifier(p1, classes)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        random_state=0,
+        task="classification",
+    ).fit(X, y, groups=groups)
+    splitter = (
+        model_selection.StratifiedGroupKFold(
+            n_splits=3, shuffle=True, random_state=0
+        )
+        if grouped
+        else model_selection.StratifiedKFold(
+            n_splits=3, shuffle=True, random_state=0
+        )
+    )
+    folds = list(splitter.split(X, y_codes, groups))
+    all_va = np.concatenate([va for _, va in folds])
+    order = np.argsort(all_va)
+    d0 = distributions.concatenate(
+        [
+            _CountingClassifier(p0, classes)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )[order]
+    d1 = distributions.concatenate(
+        [
+            _CountingClassifier(p1, classes)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )[order]
+    ref = lazy.optimize_weights(
+        [d0, d1], np.asarray(y), pooling=pooling, ordered=ordered
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights=ref.weights,
+        random_state=0,
+        task="classification",
+    ).fit(X, y)
+    np.testing.assert_allclose(
+        ens.predict_proba(X.iloc[:8]),
+        ens_fixed.predict_proba(X.iloc[:8]),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "convex"),
+    [
+        ("linear", "nll", True),
+        ("geometric", "crps", False),
+    ],
+)
+def test_ensemble_explicit_weight_objective_regression(
+    pooling, objective, convex
+):
+    rng = np.random.default_rng(89)
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=30)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=30)
+    X_va = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=20)})
+    y_va = X_va["x"].to_numpy() + rng.normal(0.0, 0.5, size=20)
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6),
+            _CountingGaussian(offset=-0.6, scale=1.2),
+        ],
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=(X_va, y_va),
+    ).fit(X_tr, y_tr)
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    opt_grid = None if pooling == "linear" else ens.native_grid_
+    ref = lazy.optimize_weights(
+        forecasts, y_va, pooling=pooling, objective=objective, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    meta = ens.provenance_["weight_learning"]
+    assert meta["objective"] == objective
+    assert meta["convex"] is convex
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "ordered", "convex"),
+    [
+        ("linear", "log_loss", False, True),
+        ("geometric", "brier", False, False),
+        ("geometric", "rps", True, False),
+    ],
+)
+def test_ensemble_explicit_weight_objective_classification(
+    pooling, objective, ordered, convex
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(91)
+    y_codes = rng.integers(0, 3, size=30)
+    p0 = {i: 0.7 * np.eye(3)[y_codes[i]] + 0.1 for i in range(30)}
+    p1 = {i: 0.4 * np.eye(3)[y_codes[i]] + 0.2 for i in range(30)}
+    X_tr = pd.DataFrame({"k": np.arange(18)})
+    X_va = pd.DataFrame({"k": np.arange(18, 30)})
+    y_tr = pd.Categorical.from_codes(
+        y_codes[:18], categories=classes, ordered=ordered
+    )
+    y_va = pd.Categorical.from_codes(
+        y_codes[18:], categories=classes, ordered=ordered
+    )
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(p0, classes),
+            _CountingClassifier(p1, classes),
+        ],
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=(X_va, y_va),
+        task="classification",
+    ).fit(X_tr, y_tr)
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    ref = lazy.optimize_weights(
+        forecasts,
+        np.asarray(y_va),
+        pooling=pooling,
+        objective=objective,
+        ordered=ordered,
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    meta = ens.provenance_["weight_learning"]
+    assert meta["objective"] == objective
+    assert meta["convex"] is convex
+
+
+def test_ensemble_edge_specs_and_invalid_callable(monkeypatch):
+    rng = np.random.default_rng(97)
+    n = 30
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+
+    # Duplicate members receive symmetric weights and unique names.
+    dup = _CountingGaussian(offset=0.2, scale=0.8)
+    ens_dup = ensemble.LazyEnsembleModel(
+        [dup, dup], pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    assert len(ens_dup.named_estimators_) == 2
+    np.testing.assert_allclose(ens_dup.weights_, [0.5, 0.5], atol=1e-12)
+
+    # One-shot generator is consumed once and reused across members.
+    folds = [
+        (np.arange(15, n), np.arange(0, 15)),
+        (np.arange(0, 15), np.arange(15, n)),
+    ]
+    ens_gen = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=((tr, va) for tr, va in folds),
+    ).fit(X, y)
+    assert ens_gen.provenance_["weight_learning"]["n_rows"] == n
+
+    # Holdout 1-D index array and boolean mask.
+    idx_hold = np.arange(0, 10)
+    mask_hold = np.arange(n) < 10
+    ens_idx = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=idx_hold,
+    ).fit(X, y)
+    ens_mask = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=mask_hold,
+    ).fit(X, y)
+    np.testing.assert_allclose(ens_idx.weights_, ens_mask.weights_, atol=1e-15)
+    assert ens_idx.provenance_["weight_learning"]["n_rows"] == 10
+
+    # Callable returning invalid weights raises ValueError.
+    for bad_w in ([-1.0, 2.0], [np.nan, 1.0], [0.0, 0.0], [1.0, 2.0, 3.0]):
+        bad = ensemble.LazyEnsembleModel(
+            [_CountingGaussian(), _CountingGaussian()],
+            pooling="linear",
+            weights=lambda _f, _y, out=bad_w: out,
+            validation=2,
+        )
+        with pytest.raises(ValueError):
+            bad.fit(X, y)
+
+    # Reversed ordered Categorical in separate validation fails pre-fit.
+    cls_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", cls_log)
+    classes = ["low", "mid", "high"]
+    probas = {i: np.array([0.6, 0.3, 0.1]) for i in range(6)}
+    Xc = pd.DataFrame({"k": np.arange(6)})
+    yc = pd.Categorical.from_codes(
+        [0, 1, 2, 0, 1, 2], categories=classes, ordered=True
+    )
+    y_bad = pd.Categorical(
+        ["low", "high"], categories=list(reversed(classes)), ordered=True
+    )
+    bad_ord = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas, classes, tag="o"),
+            _CountingClassifier(probas, classes, tag="o"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(Xc.iloc[:2], y_bad),
+        task="classification",
+    )
+    with pytest.raises(ValueError, match="ordered categories"):
+        bad_ord.fit(Xc, yc)
+    assert cls_log == {}
+
+    # Early _check_task_support validates weight_objective.
+    bad_obj = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(), _CountingGaussian()],
+        pooling="linear",
+        weights="auto",
+        weight_objective="brier",
+    )
+    with pytest.raises(ValueError, match="classification"):
+        bad_obj._check_task_support("regression")
+
+
+def test_ensemble_metadata_routing_non_consuming_and_opted_out_pipeline(
+    monkeypatch,
+):
+    rng = np.random.default_rng(101)
+    n = 36
+    X = pd.DataFrame(
+        {
+            "x": rng.normal(0.0, 1.0, size=n),
+            "curve": [rng.normal(size=(1, 1, 4)) for _ in range(n)],
+        }
+    )
+    X_num = X[["x"]]
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    groups = np.arange(n) % 6
+
+    orig_tab_fit_transform = lazy.Tabularizer.fit_transform
+    tab_groups: list[bool] = []
+
+    def spy_tab_fit_transform(self, X_in, y_in=None, groups=None):
+        tab_groups.append(groups is not None)
+        return orig_tab_fit_transform(self, X_in, y_in, groups=groups)
+
+    monkeypatch.setattr(
+        lazy.Tabularizer, "fit_transform", spy_tab_fit_transform
+    )
+
+    pipe_scaler = lazy.make_pipeline(
+        preprocessing.StandardScaler(), _CountingGaussian(offset=0.1, scale=0.7)
+    )
+    with sklearn.config_context(enable_metadata_routing=True):
+        tab_off = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            table="reduce",
+            reducer="pls",
+            statistics=False,
+            random_state=0,
+        ).set_fit_request(groups=False)
+        pipe_tab_off = lazy.make_pipeline(
+            tab_off, _CountingGaussian(offset=-0.2, scale=0.9)
+        )
+        ens_scaler = ensemble.LazyEnsembleModel(
+            [pipe_scaler, _CountingGaussian(offset=-0.4, scale=1.0)],
+            pooling="linear",
+            weights="auto",
+            validation=3,
+        ).fit(X_num, y, groups=groups)
+        assert ens_scaler.provenance_["weight_learning"]["split"]["grouped"]
+
+        ens_off = ensemble.LazyEnsembleModel(
+            [pipe_tab_off, pipe_tab_off],
+            pooling="linear",
+            weights="auto",
+            validation=3,
+        ).fit(X, y, groups=groups)
+        assert ens_off.provenance_["weight_learning"]["split"]["grouped"]
+    assert len(tab_groups) == 8 and not any(tab_groups)
+
+
+def test_ensemble_classification_missing_fold_class_fails_before_fit(
+    monkeypatch,
+):
+    classes = ["a", "b", "rare"]
+    # Case A: single-row rare class with default 5-fold CV.
+    y_single = np.array(["a"] * 10 + ["b"] * 10 + ["rare"])
+    X_single = pd.DataFrame({"k": np.arange(len(y_single))})
+    probas_a = {i: np.array([0.5, 0.3, 0.2]) for i in range(len(y_single) + 3)}
+    log_a: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_a)
+    ens_a = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes, tag="a0"),
+            _CountingClassifier(probas_a, classes, tag="a1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=5,
+        task="classification",
+    )
+    with pytest.raises(ValueError) as exc_a:
+        ens_a.fit(X_single, y_single)
+    msg_a = str(exc_a.value)
+    assert "class(es) 'rare' (1 row)" in msg_a
+    assert "np.str_" not in msg_a
+    assert "merge or drop" in msg_a
+    assert "validation=(X_val, y_val)" in msg_a
+    assert "fixed weights" in msg_a
+    assert log_a == {}
+
+    # Same single-row data fits cleanly with equal weights or separate val.
+    ens_eq = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes),
+            _CountingClassifier(probas_a, classes),
+        ],
+        pooling="linear",
+        task="classification",
+    ).fit(X_single, y_single)
+    np.testing.assert_allclose(ens_eq.weights_, [0.5, 0.5], atol=0.0)
+    X_va = pd.DataFrame({"k": np.arange(len(y_single), len(y_single) + 3)})
+    y_va = np.array(["a", "b", "rare"])
+    ens_sep = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes, tag="s0"),
+            _CountingClassifier(probas_a, classes, tag="s1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(X_va, y_va),
+        task="classification",
+    ).fit(X_single, y_single)
+    assert len(log_a["s0"]) == 1 and len(log_a["s1"]) == 1
+    assert np.isclose(ens_sep.weights_.sum(), 1.0, atol=1e-15)
+
+    # Case B: rare class confined to one group (2 rows) with GroupKFold.
+    y_grp = np.array(["a", "b", "a", "b"] * 3 + ["rare", "rare"])
+    groups = np.repeat(np.arange(7), 2)
+    X_grp = pd.DataFrame({"k": np.arange(len(y_grp))})
+    probas_b = {i: np.array([0.4, 0.4, 0.2]) for i in range(len(y_grp))}
+    log_b: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_b)
+    for val in (model_selection.GroupKFold(n_splits=3), 3):
+        ens_b = ensemble.LazyEnsembleModel(
+            [
+                _CountingClassifier(probas_b, classes, tag="b0"),
+                _CountingClassifier(probas_b, classes, tag="b1"),
+            ],
+            pooling="linear",
+            weights="auto",
+            validation=val,
+            task="classification",
+        )
+        with pytest.raises(ValueError) as exc_b:
+            ens_b.fit(X_grp, y_grp, groups=groups)
+        assert "'rare'" in str(exc_b.value)
+        assert "np.str_" not in str(exc_b.value)
+        assert "2 rows" in str(exc_b.value)
+        assert log_b == {}
+
+    # Case C: custom (train, val) fold omitting a class from training.
+    y_cust = np.array(["a", "a", "b", "b", "rare", "rare"])
+    X_cust = pd.DataFrame({"k": np.arange(6)})
+    folds_cust = [
+        (np.array([0, 1, 2, 3]), np.array([4, 5])),
+        (np.array([2, 3, 4, 5]), np.array([0, 1])),
+    ]
+    log_c: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_c)
+    ens_c = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_b, classes, tag="c0"),
+            _CountingClassifier(probas_b, classes, tag="c1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=folds_cust,
+        task="classification",
+    )
+    with pytest.raises(ValueError) as exc_c:
+        ens_c.fit(X_cust, y_cust)
+    assert "'rare'" in str(exc_c.value)
+    assert "np.str_" not in str(exc_c.value)
+    assert "2 rows" in str(exc_c.value)
+    assert log_c == {}
+
+
+class _ProvenanceCountingGaussian(_FixedGaussian):
+    """Fake regressor recording every ``fit`` call by tag."""
+
+    _fit_log: dict[str, int] = {}
+
+    def __init__(self, offset: float = 0.0, scale: float = 1.0, tag: str = ""):
+        super().__init__(offset=offset, scale=scale)
+        self.tag = tag
+
+    def _fit(self, X, y):
+        self._fit_log[self.tag] = self._fit_log.get(self.tag, 0) + 1
+        super()._fit(X, y)
+
+
+def test_weight_provenance_exact_fit_and_refit_counts(monkeypatch):
+    rng = np.random.default_rng(7)
+    n = 30
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.1 * rng.normal(size=n)
+    X_val = pd.DataFrame({"x": rng.normal(size=10)})
+    y_val = X_val["x"].to_numpy() + 0.1 * rng.normal(size=10)
+
+    def _members(n_mem: int) -> list[_ProvenanceCountingGaussian]:
+        return [
+            _ProvenanceCountingGaussian(
+                offset=0.2 * i, scale=0.5 + 0.5 * i, tag=f"m{i}"
+            )
+            for i in range(n_mem)
+        ]
+
+    # Equal weights: M fits, 0 refits, no weight_learning summary.
+    log: dict[str, int] = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    eq = ensemble.LazyEnsembleModel(_members(2), pooling="linear").fit(X, y)
+    wp_eq = eq.weight_provenance_
+    assert wp_eq.mode == "equal"
+    assert (wp_eq.member_fits, wp_eq.refits) == (2, 0)
+    assert sum(log.values()) == 2
+    assert wp_eq.folds == () and wp_eq.split is None
+    assert "weight_learning" not in eq.provenance_
+
+    # K=3 out-of-fold auto: K*M + M = 8 fits, M = 2 refits, read-only folds.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    oof = ensemble.LazyEnsembleModel(
+        _members(2), pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    wp_oof = oof.weight_provenance_
+    assert wp_oof.mode == "auto"
+    assert (wp_oof.member_fits, wp_oof.refits) == (8, 2)
+    assert sum(log.values()) == 8
+    assert len(wp_oof.folds) == 3 and wp_oof.split is not None
+    assert wp_oof.split.n_splits == 3
+    for tr, va in wp_oof.folds:
+        assert not tr.flags.writeable and not va.flags.writeable
+
+    # Separate holdout: M fits, 0 refits, empty folds.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    sep = ensemble.LazyEnsembleModel(
+        _members(2),
+        pooling="linear",
+        weights="auto",
+        validation=(X_val, y_val),
+    ).fit(X, y)
+    wp_sep = sep.weight_provenance_
+    assert (wp_sep.member_fits, wp_sep.refits) == (2, 0)
+    assert sum(log.values()) == 2
+    assert wp_sep.folds == () and wp_sep.fold_member_losses == ()
+
+    # Single member with weights="auto": 1 fit, 0 refits, skipped.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    one = ensemble.LazyEnsembleModel(
+        _members(1), pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    wp_one = one.weight_provenance_
+    assert (wp_one.member_fits, wp_one.refits) == (1, 0)
+    assert sum(log.values()) == 1
+    assert wp_one.skipped == "single_member"
+
+    # Callable weights with K=3 OOF: K*M + M = 8 fits, M = 2 refits.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    call_ens = ensemble.LazyEnsembleModel(
+        _members(2),
+        pooling="linear",
+        weights=lambda forecasts, y_eval: [0.3, 0.7],
+        validation=3,
+    ).fit(X, y)
+    wp_call = call_ens.weight_provenance_
+    assert wp_call.mode == "callable"
+    assert (wp_call.member_fits, wp_call.refits) == (8, 2)
+    assert sum(log.values()) == 8
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "expected_obj", "expected_convex"),
+    [
+        ("linear", "auto", "crps", True),
+        ("geometric", "auto", "nll", True),
+        ("geometric", "crps", "crps", False),
+    ],
+)
+def test_weight_provenance_regression_losses_match_evaluate_oracle(
+    pooling, objective, expected_obj, expected_convex
+):
+    rng = np.random.default_rng(11)
+    n = 30
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.15 * rng.normal(size=n)
+    members = [
+        _FixedGaussian(offset=0.0, scale=0.35),
+        _FixedGaussian(offset=0.8, scale=0.9),
+    ]
+    ens = ensemble.LazyEnsembleModel(
+        members,
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=3,
+    ).fit(X, y)
+    wp = ens.weight_provenance_
+    assert wp.objective == expected_obj
+    assert wp.convex is expected_convex
+    if expected_convex:
+        assert wp.learned_loss is not None and wp.equal_loss is not None
+        assert wp.learned_loss <= wp.equal_loss + 1e-12
+
+    opt_grid = (
+        ensemble._pool_grid(
+            ens.y_range_,
+            [m._default_grid() for m in ens.estimators_],
+            ens.pool_bins,
+        )
+        if expected_obj == "nll"
+        else None
+    )
+    names = list(ens.named_estimators_)
+    fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
+    all_va = np.concatenate([va for _, va in wp.folds])
+    order = np.argsort(all_va)
+    for name, est in zip(names, ens.estimators_, strict=True):
+        fold_dists = [
+            est.predict_distribution(X.iloc[va]) for _, va in wp.folds
+        ]
+        for fi, ((_, va), dist) in enumerate(
+            zip(wp.folds, fold_dists, strict=True)
+        ):
+            oracle_f = float(
+                metrics_lib.evaluate(
+                    y[va], dist, metrics=expected_obj, y_grid=opt_grid
+                ).iloc[0][expected_obj]
+            )
+            assert abs(wp.fold_member_losses[fi][name] - oracle_f) <= 1e-12
+        oof_dist = distributions.concatenate(fold_dists)[order]
+        oracle_all = float(
+            metrics_lib.evaluate(
+                y[all_va[order]],
+                oof_dist,
+                metrics=expected_obj,
+                y_grid=opt_grid,
+            ).iloc[0][expected_obj]
+        )
+        assert abs(wp.member_losses[name] - oracle_all) <= 1e-12
+        wmean = float(
+            np.average(
+                [fl[name] for fl in wp.fold_member_losses], weights=fold_sizes
+            )
+        )
+        assert abs(wmean - wp.member_losses[name]) <= 1e-12
+
+
+@pytest.mark.parametrize(
+    ("pooling", "ordered", "expected_obj"),
+    [
+        ("linear", False, "brier"),
+        ("geometric", False, "log_loss"),
+        ("linear", True, "rps"),
+    ],
+)
+def test_weight_provenance_classification_losses_match_evaluate_oracle(
+    pooling, ordered, expected_obj
+):
+    classes = ["c0", "c1", "c2"]
+    n = 18
+    X = pd.DataFrame({"k": np.arange(n)})
+    codes = np.array([0, 1, 2] * 6)
+    y = pd.Categorical.from_codes(codes, categories=classes, ordered=ordered)
+    p_good = {
+        i: (
+            np.array([0.8, 0.15, 0.05])
+            if codes[i] == 0
+            else (
+                np.array([0.1, 0.8, 0.1])
+                if codes[i] == 1
+                else np.array([0.05, 0.15, 0.8])
+            )
+        )
+        for i in range(n)
+    }
+    p_weak = {i: np.array([0.4, 0.3, 0.3]) for i in range(n)}
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _FixedClassifier(p_good, classes),
+            _FixedClassifier(p_weak, classes),
+        ],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        task="classification",
+    ).fit(X, y)
+    wp = ens.weight_provenance_
+    assert wp.objective == expected_obj
+    assert wp.convex is True
+    assert wp.learned_loss is not None and wp.equal_loss is not None
+    assert wp.learned_loss <= wp.equal_loss + 1e-12
+
+    all_va = np.concatenate([va for _, va in wp.folds])
+    order = np.argsort(all_va)
+    fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
+    for name, est in zip(ens.named_estimators_, ens.estimators_, strict=True):
+        fold_dists = [
+            est.predict_distribution(X.iloc[va]) for _, va in wp.folds
+        ]
+        for fi, ((_, va), dist) in enumerate(
+            zip(wp.folds, fold_dists, strict=True)
+        ):
+            oracle_f = float(
+                metrics_lib.evaluate(y[va], dist, metrics=expected_obj).iloc[0][
+                    expected_obj
+                ]
+            )
+            assert abs(wp.fold_member_losses[fi][name] - oracle_f) <= 1e-12
+        oof_dist = distributions.concatenate(fold_dists)[order]
+        oracle_all = float(
+            metrics_lib.evaluate(
+                y[all_va[order]], oof_dist, metrics=expected_obj
+            ).iloc[0][expected_obj]
+        )
+        assert abs(wp.member_losses[name] - oracle_all) <= 1e-12
+        wmean = float(
+            np.average(
+                [fl[name] for fl in wp.fold_member_losses], weights=fold_sizes
+            )
+        )
+        assert abs(wmean - wp.member_losses[name]) <= 1e-12
+
+
+def test_weight_provenance_json_summary_and_pickle_round_trip():
+    rng = np.random.default_rng(19)
+    n = 24
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.1 * rng.normal(size=n)
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.5, scale=0.8),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+    ).fit(X, y)
+    summary = ens.provenance_["weight_learning"]
+    dumped = json.loads(json.dumps(summary))
+    wp = ens.weight_provenance_
+    assert dumped["mode"] == wp.mode
+    assert dumped["objective"] == wp.objective
+    assert dumped["member_losses"] == wp.member_losses
+    assert dumped["member_fits"] == wp.member_fits
+    assert dumped["refits"] == wp.refits
+    assert dumped["loss"] == wp.learned_loss
+    assert dumped["equal_loss"] == wp.equal_loss
+
+    restored = pickle.loads(pickle.dumps(ens))
+    rwp = restored.weight_provenance_
+    assert rwp.mode == wp.mode
+    assert rwp.objective == wp.objective
+    assert rwp.member_losses == wp.member_losses
+    assert rwp.fold_member_losses == wp.fold_member_losses
+    assert (rwp.member_fits, rwp.refits) == (wp.member_fits, wp.refits)
+    assert len(rwp.folds) == len(wp.folds)
+    for (tr_a, va_a), (tr_b, va_b) in zip(rwp.folds, wp.folds, strict=True):
+        np.testing.assert_array_equal(tr_a, tr_b)
+        np.testing.assert_array_equal(va_a, va_b)
+        assert not tr_a.flags.writeable and not va_a.flags.writeable
+    assert restored.provenance_["weight_learning"] == summary
+
+
+# -- Scale-aware shrinkage (#751) --------------------------------------------
+
+
+def _exact_qp_2(gram: np.ndarray, pen_c: float) -> np.ndarray:
+    denom = float(gram[0, 0] + gram[1, 1] - 2.0 * gram[0, 1] + 2.0 * pen_c)
+    w0 = float(np.clip((gram[1, 1] - gram[0, 1] + pen_c) / denom, 0.0, 1.0))
+    return np.array([w0, 1.0 - w0], dtype=np.float64)
+
+
+def _exact_kkt_active_solve(
+    gram: np.ndarray, pen_c: float, active: np.ndarray
+) -> np.ndarray:
+    m = gram.shape[0]
+    u = np.full(m, 1.0 / float(m), dtype=np.float64)
+    k = active.size
+    mat = np.zeros((k + 1, k + 1), dtype=np.float64)
+    mat[:k, :k] = gram[np.ix_(active, active)] + pen_c * np.eye(
+        k, dtype=np.float64
+    )
+    mat[:k, k] = -1.0
+    mat[k, :k] = 1.0
+    rhs = np.concatenate([pen_c * u[active], [1.0]])
+    return np.linalg.solve(mat, rhs)[:k]
+
+
+def _brentq_2_member(eval_fn, pen_c: float) -> np.ndarray:
+    def dphi(t: float) -> float:
+        w = np.array([t, 1.0 - t], dtype=np.float64)
+        _, g, _ = eval_fn(w, False)
+        return float(g[0] - g[1] + 4.0 * pen_c * (t - 0.5))
+
+    if dphi(0.0) >= 0.0:
+        return np.array([0.0, 1.0], dtype=np.float64)
+    if dphi(1.0) <= 0.0:
+        return np.array([1.0, 0.0], dtype=np.float64)
+    w0 = float(optimize.brentq(dphi, 0.0, 1.0, xtol=1e-14, rtol=1e-14))
+    return np.array([w0, 1.0 - w0], dtype=np.float64)
+
+
+def test_shrinkage_linear_exact_2_and_3_member_oracles():
+    rng = np.random.default_rng(751)
+    y = rng.normal(0.0, 1.0, size=40)
+    edges = np.linspace(-5.0, 5.0, 41)
+    grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
+    d0 = _hist_from_gaussians(edges, y + 0.05, 0.45)
+    d1 = _hist_from_gaussians(edges, y + 0.75, 1.05)
+    d2 = _hist_from_gaussians(edges, y - 0.40, 0.70)
+    d_bad = _hist_from_gaussians(edges, y + 2.8, 1.8)
+
+    classes = np.array(["a", "b", "c"])
+    yc = rng.choice(classes, size=50)
+    idx = np.searchsorted(classes, yc)
+    base_p = np.full((50, 3), 0.1)
+    base_p[np.arange(50), idx] = 0.8
+    p0 = 0.75 * base_p + 0.25 * rng.dirichlet([1.0, 1.0, 1.0], size=50)
+    p1 = 0.45 * base_p + 0.55 * rng.dirichlet([1.0, 1.0, 1.0], size=50)
+    p_bad = np.roll(base_p, shift=1, axis=1)
+    c0 = distributions.CategoricalDistribution(p0, classes, ordered=True)
+    c1 = distributions.CategoricalDistribution(p1, classes, ordered=True)
+    c_bad = distributions.CategoricalDistribution(p_bad, classes, ordered=True)
+    c2 = distributions.CategoricalDistribution(
+        0.60 * base_p + 0.40 * rng.dirichlet([1.0, 1.0, 1.0], size=50),
+        classes,
+        ordered=True,
+    )
+    codes = np.searchsorted(classes, yc)
+
+    cases = [
+        (
+            "crps_native",
+            [d0, d1],
+            [d0, d1, d2],
+            [d0, d_bad],
+            y,
+            "linear",
+            "crps",
+            None,
+            False,
+            _pool_weights._linear_crps_native_gram([d0, d1], y),
+            _pool_weights._linear_crps_native_gram([d0, d1, d2], y),
+            _pool_weights._linear_crps_native_gram([d0, d_bad], y),
+            True,
+        ),
+        (
+            "crps_grid",
+            [d0, d1],
+            [d0, d1, d2],
+            [d0, d_bad],
+            y,
+            "linear",
+            "crps",
+            grid,
+            False,
+            _pool_weights._linear_crps_grid_gram([d0, d1], y, grid),
+            _pool_weights._linear_crps_grid_gram([d0, d1, d2], y, grid),
+            _pool_weights._linear_crps_grid_gram([d0, d_bad], y, grid),
+            True,
+        ),
+        (
+            "brier",
+            [c0, c1],
+            [c0, c1, c2],
+            [c0, c_bad],
+            yc,
+            "linear",
+            "brier",
+            None,
+            False,
+            _pool_weights._linear_brier_gram(np.stack([p0, p1], axis=0), codes),
+            _pool_weights._linear_brier_gram(
+                np.stack([p0, p1, c2.probabilities], axis=0), codes
+            ),
+            _pool_weights._linear_brier_gram(
+                np.stack([p0, p_bad], axis=0), codes
+            ),
+            False,
+        ),
+        (
+            "rps",
+            [c0, c1],
+            [c0, c1, c2],
+            [c0, c_bad],
+            yc,
+            "linear",
+            "rps",
+            None,
+            True,
+            _pool_weights._linear_rps_gram(np.stack([p0, p1], axis=0), codes),
+            _pool_weights._linear_rps_gram(
+                np.stack([p0, p1, c2.probabilities], axis=0), codes
+            ),
+            _pool_weights._linear_rps_gram(
+                np.stack([p0, p_bad], axis=0), codes
+            ),
+            False,
+        ),
+    ]
+    strengths = (0.0, 0.1, 1.0, 10.0, 1e4)
+    for (
+        label,
+        m2,
+        m3,
+        mb,
+        yt,
+        pool,
+        obj,
+        yg,
+        ordered,
+        g2,
+        g3,
+        gb,
+        is_crps,
+    ) in cases:
+        for lam in strengths:
+            for pair, gram in ((m2, g2), (mb, gb)):
+                r2 = lazy.optimize_weights(
+                    pair,
+                    yt,
+                    pooling=pool,
+                    objective=obj,
+                    y_grid=yg,
+                    shrinkage=lam,
+                    ordered=ordered,
+                )
+                pen_c = lam * (r2.equal_loss if is_crps else 1.0)
+                expected = _exact_qp_2(gram, pen_c)
+                np.testing.assert_allclose(
+                    r2.weights,
+                    expected,
+                    rtol=1e-10,
+                    atol=1e-10,
+                    err_msg=f"{label} 2-member lam={lam}",
+                )
+                assert r2.loss <= r2.equal_loss + 1e-14
+                assert r2.converged is True
+
+            r3 = lazy.optimize_weights(
+                m3,
+                yt,
+                pooling=pool,
+                objective=obj,
+                y_grid=yg,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            pen_c3 = lam * (r3.equal_loss if is_crps else 1.0)
+            u3 = np.full(3, 1.0 / 3.0, dtype=np.float64)
+            pen_grad = 2.0 * (g3 @ r3.weights) + 2.0 * pen_c3 * (
+                r3.weights - u3
+            )
+            _assert_kkt(r3.weights, pen_grad, tol=1e-10)
+            active = np.flatnonzero(r3.weights > 1e-8)
+            w_exact = _exact_kkt_active_solve(g3, pen_c3, active)
+            np.testing.assert_allclose(
+                r3.weights[active],
+                w_exact,
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=f"{label} 3-member active KKT lam={lam}",
+            )
+
+    # Boundary-active 3-member CRPS where weak member drops to 0 at lam=0
+    # and re-enters at larger lam.
+    r_free = lazy.optimize_weights(
+        [d0, d2, d_bad], y, pooling="linear", objective="crps", shrinkage=0.0
+    )
+    r_big = lazy.optimize_weights(
+        [d0, d2, d_bad], y, pooling="linear", objective="crps", shrinkage=5.0
+    )
+    assert r_free.weights[2] < 1e-8
+    assert r_big.weights[2] > 0.1
+    g_bnd = _pool_weights._linear_crps_native_gram([d0, d2, d_bad], y)
+    pen_cb = 5.0 * r_big.equal_loss
+    _assert_kkt(
+        r_big.weights,
+        2.0 * (g_bnd @ r_big.weights)
+        + 2.0 * pen_cb * (r_big.weights - np.full(3, 1.0 / 3.0)),
+        tol=1e-10,
+    )
+
+    # Linear NLL and geometric log_loss: 2-member brentq & 3-member KKT.
+    prob_lnll_2 = _pool_weights._build_reg_problem(
+        [d0, d1], y, "linear", "nll", None, False, "raise"
+    )
+    prob_lnll_3 = _pool_weights._build_reg_problem(
+        [d0, d1, d2], y, "linear", "nll", None, False, "raise"
+    )
+    prob_gll_2 = _pool_weights._build_class_problem(
+        [None, None], [c0, c1], yc, "geometric", "log_loss", None, True, "raise"
+    )
+    prob_gll_3 = _pool_weights._build_class_problem(
+        [None, None, None],
+        [c0, c1, c2],
+        yc,
+        "geometric",
+        "log_loss",
+        None,
+        True,
+        "raise",
+    )
+    for label, m2, m3, yt, pool, obj, ordered, pr2, pr3 in (
+        (
+            "linear_nll",
+            [d0, d1],
+            [d0, d1, d2],
+            y,
+            "linear",
+            "nll",
+            False,
+            prob_lnll_2,
+            prob_lnll_3,
+        ),
+        (
+            "geo_log_loss",
+            [c0, c1],
+            [c0, c1, c2],
+            yc,
+            "geometric",
+            "log_loss",
+            True,
+            prob_gll_2,
+            prob_gll_3,
+        ),
+    ):
+        for lam in (0.0, 0.1, 1.0, 10.0):
+            r2 = lazy.optimize_weights(
+                m2,
+                yt,
+                pooling=pool,
+                objective=obj,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            w_ref = _brentq_2_member(pr2.eval_fn, lam)
+            np.testing.assert_allclose(
+                r2.weights,
+                w_ref,
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=f"{label} 2-member lam={lam}",
+            )
+            r3 = lazy.optimize_weights(
+                m3,
+                yt,
+                pooling=pool,
+                objective=obj,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            _, g3_val, _ = pr3.eval_fn(r3.weights, False)
+            pen_g = g3_val + 2.0 * lam * (r3.weights - np.full(3, 1.0 / 3.0))
+            _assert_kkt(r3.weights, pen_g, tol=1e-10)
+
+    # Duplicate/identical members with shrinkage > 0 -> exact equal weights.
+    dup = lazy.optimize_weights(
+        [d0, d0, d0], y, pooling="linear", shrinkage=0.5
+    )
+    np.testing.assert_allclose(dup.weights, np.full(3, 1.0 / 3.0), atol=1e-12)
+
+    # Monotonic non-increasing distance from equal weights.
+    u3 = np.full(3, 1.0 / 3.0, dtype=np.float64)
+    dists = [
+        float(
+            np.linalg.norm(
+                lazy.optimize_weights(
+                    [d0, d1, d2], y, pooling="linear", shrinkage=lam
+                ).weights
+                - u3
+            )
+        )
+        for lam in (0.0, 0.05, 0.5, 5.0, 50.0, math.inf)
+    ]
+    for prev, curr in zip(dists[:-1], dists[1:], strict=True):
+        assert curr <= prev + 1e-12
+
+
+def test_shrinkage_crps_affine_target_rescaling_invariance():
+    rng = np.random.default_rng(752)
+    step = 2.0**16
+    y = np.round(rng.normal(0.0, 1.0, size=35) * step) / step
+    edges = np.arange(-5.0, 5.25, 0.25)
+    quants = np.linspace(0.05, 0.95, 19)
+    h0 = _hist_from_gaussians(edges, y + 0.05, 0.45)
+    h1 = _hist_from_gaussians(edges, y + 0.9, 1.1)
+    h2 = _hist_from_gaussians(edges, y - 0.5, 0.8)
+    q0, q1, q2 = (
+        distributions.QuantileDistribution(
+            q.quants, np.round(q.locs * step) / step
+        )
+        for q in (
+            _quant_from_gaussians(quants, y + 0.05, 0.45),
+            _quant_from_gaussians(quants, y + 0.9, 1.1),
+            _quant_from_gaussians(quants, y - 0.5, 0.8),
+        )
+    )
+    base_grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
+
+    transforms = ((1024.0, -50.0), (2.0**-10, 25.0), (8.0, 0.0))
+    for lam in (0.0, 0.25, 2.0, 50.0):
+        # Linear CRPS (native and explicit grid).
+        for use_grid in (False, True):
+            g_base = base_grid if use_grid else None
+            r_base = lazy.optimize_weights(
+                [h0, h1, h2],
+                y,
+                pooling="linear",
+                objective="crps",
+                y_grid=g_base,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                ht = [
+                    distributions.HistogramDistribution(et, m.probabilities)
+                    for m in (h0, h1, h2)
+                ]
+                gt = (
+                    grid_lib.Grid.from_edges(et, normalization="histogram")
+                    if use_grid
+                    else None
+                )
+                rt = lazy.optimize_weights(
+                    ht,
+                    yt,
+                    pooling="linear",
+                    objective="crps",
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"linear crps grid={use_grid} lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss, a * r_base.loss, rtol=1e-10, atol=0.0
+                )
+
+        # Quantile CRPS and geometric CRPS (explicit rescaled y_grid).
+        for pooling, base_members, obj in (
+            ("quantile", (q0, q1, q2), "crps"),
+            ("geometric", (h0, h1, h2), "crps"),
+        ):
+            r_base = lazy.optimize_weights(
+                list(base_members),
+                y,
+                pooling=pooling,
+                objective=obj,
+                y_grid=base_grid,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                gt = grid_lib.Grid.from_edges(et, normalization="histogram")
+                if pooling == "quantile":
+                    mt = [
+                        distributions.QuantileDistribution(
+                            m.quants, a * m.locs + b
+                        )
+                        for m in base_members
+                    ]
+                else:
+                    mt = [
+                        distributions.HistogramDistribution(et, m.probabilities)
+                        for m in base_members
+                    ]
+                rt = lazy.optimize_weights(
+                    mt,
+                    yt,
+                    pooling=pooling,
+                    objective=obj,
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"{pooling} crps lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss, a * r_base.loss, rtol=1e-10, atol=0.0
+                )
+
+        # Linear and geometric NLL (weights unchanged; loss shifts by log(a)).
+        for pooling in ("linear", "geometric"):
+            r_base = lazy.optimize_weights(
+                [h0, h1, h2],
+                y,
+                pooling=pooling,
+                objective="nll",
+                y_grid=base_grid,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                gt = grid_lib.Grid.from_edges(et, normalization="histogram")
+                ht = [
+                    distributions.HistogramDistribution(et, m.probabilities)
+                    for m in (h0, h1, h2)
+                ]
+                rt = lazy.optimize_weights(
+                    ht,
+                    yt,
+                    pooling=pooling,
+                    objective="nll",
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"{pooling} nll lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss,
+                    r_base.loss + math.log(a),
+                    rtol=1e-10,
+                    atol=1e-10,
+                )
+
+
+def test_shrinkage_zero_infinite_and_extreme_limits():
+    rng = np.random.default_rng(753)
+    y = rng.normal(0.0, 1.0, size=25)
+    edges = np.linspace(-4.0, 4.0, 21)
+    d0 = _hist_from_gaussians(edges, y + 0.1, 0.5)
+    d1 = _hist_from_gaussians(edges, y - 0.5, 0.9)
+    d2 = _hist_from_gaussians(edges, y + 0.8, 1.2)
+    classes = np.array(["a", "b"])
+    yc = rng.choice(classes, size=25)
+    c0 = distributions.CategoricalDistribution(
+        np.tile([0.75, 0.25], (25, 1)), classes
+    )
+    c1 = distributions.CategoricalDistribution(
+        np.tile([0.35, 0.65], (25, 1)), classes
+    )
+
+    for pooling in ("linear", "geometric", "quantile"):
+        r_omit = lazy.optimize_weights([d0, d1, d2], y, pooling=pooling)
+        r_zero = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=0.0
+        )
+        np.testing.assert_array_equal(r_zero.weights, r_omit.weights)
+        assert r_zero.loss == r_omit.loss
+        assert r_zero.shrinkage == 0.0
+
+        r_neg0 = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=-0.0
+        )
+        assert r_neg0.shrinkage == 0.0
+        assert math.copysign(1.0, r_neg0.shrinkage) > 0.0
+
+        r_inf = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=math.inf
+        )
+        np.testing.assert_allclose(
+            r_inf.weights, np.full(3, 1.0 / 3.0), atol=1e-15
+        )
+        assert r_inf.n_iter == 0
+        assert r_inf.converged is True
+        assert r_inf.loss == r_inf.equal_loss
+
+        r_huge = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=1e308
+        )
+        assert np.isfinite(r_huge.weights).all()
+        assert r_huge.converged is True
+        np.testing.assert_allclose(
+            r_huge.weights, np.full(3, 1.0 / 3.0), atol=1e-12
+        )
+
+    for pooling in ("linear", "geometric"):
+        rc_inf = lazy.optimize_weights(
+            [c0, c1], yc, pooling=pooling, shrinkage=math.inf
+        )
+        np.testing.assert_allclose(rc_inf.weights, [0.5, 0.5], atol=1e-15)
+        assert rc_inf.n_iter == 0
+        assert rc_inf.converged is True
+        assert rc_inf.loss == rc_inf.equal_loss
+
+    # Zero-loss edge cases (CRPS = 0 and Brier/RPS = 0).
+    h_exact = distributions.HistogramDistribution(
+        np.array([0.0, 0.0, 1.0]), np.array([[1.0, 0.0], [1.0, 0.0]])
+    )
+    r_zcrps = lazy.optimize_weights(
+        [h_exact, h_exact],
+        np.array([0.0, 0.0]),
+        pooling="linear",
+        objective="crps",
+        shrinkage=1.0,
+    )
+    np.testing.assert_allclose(r_zcrps.weights, [0.5, 0.5], atol=1e-15)
+    assert r_zcrps.n_iter == 0 and r_zcrps.converged is True
+    assert r_zcrps.loss == 0.0
+
+    c_exact = distributions.CategoricalDistribution(
+        np.array([[1.0, 0.0], [0.0, 1.0]]),
+        np.array(["a", "b"]),
+        ordered=True,
+    )
+    for obj in ("brier", "rps"):
+        r_zc = lazy.optimize_weights(
+            [c_exact, c_exact],
+            np.array(["a", "b"]),
+            pooling="linear",
+            objective=obj,
+            ordered=True,
+            shrinkage=1.0,
+        )
+        np.testing.assert_allclose(r_zc.weights, [0.5, 0.5], atol=1e-15)
+        assert r_zc.n_iter == 0 and r_zc.converged is True
+        assert r_zc.loss == 0.0
+
+
+def test_ensemble_weight_shrinkage_integration_and_provenance(monkeypatch):
+    rng = np.random.default_rng(754)
+    n = 36
+    X_tr = pd.DataFrame({"x": rng.normal(size=n)})
+    y_tr = X_tr["x"].to_numpy() + 0.3 * rng.normal(size=n)
+    folds = list(model_selection.KFold(n_splits=3).split(X_tr))
+
+    for pooling in ("linear", "geometric", "quantile"):
+        ens_def = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+        ).fit(X_tr, y_tr)
+        ens_z = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+            weight_shrinkage=0.0,
+        ).fit(X_tr, y_tr)
+        np.testing.assert_array_equal(ens_z.weights_, ens_def.weights_)
+
+        ens_s = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+            weight_shrinkage=0.75,
+        ).fit(X_tr, y_tr)
+        oof = {}
+        for name, est in zip(
+            ens_s.named_estimators_.keys(),
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            strict=True,
+        ):
+            parts = []
+            for tr, va in folds:
+                m = sklearn_base.clone(est).fit(X_tr.iloc[tr], y_tr[tr])
+                parts.append(m.predict_distribution(X_tr.iloc[va]))
+            order = np.argsort(np.concatenate([va for _, va in folds]))
+            oof[name] = ensemble._stitch_oof_member(
+                parts, order, pool_grid=ens_s.native_grid_
+            )
+        opt_grid = None if pooling == "linear" else ens_s.native_grid_
+        standalone = lazy.optimize_weights(
+            oof, y_tr, pooling=pooling, y_grid=opt_grid, shrinkage=0.75
+        )
+        np.testing.assert_allclose(
+            ens_s.weights_, standalone.weights, atol=1e-12
+        )
+        assert ens_s.weight_provenance_.shrinkage == 0.75
+        assert ens_s.provenance_["weight_learning"]["shrinkage"] == 0.75
+
+    # Classification parity (linear and geometric).
+    classes = ["a", "b"]
+    Xc = pd.DataFrame({"k": np.arange(18)})
+    yc = np.array(["a", "b"] * 9)
+    p0_map = {
+        i: np.array([0.8, 0.2] if yc[i] == "a" else [0.2, 0.8])
+        for i in range(18)
+    }
+    p1_map = {
+        i: np.array([0.55, 0.45] if yc[i] == "a" else [0.45, 0.55])
+        for i in range(18)
+    }
+    cfolds = list(model_selection.StratifiedKFold(n_splits=3).split(Xc, yc))
+    for pooling in ("linear", "geometric"):
+        ens_c = ensemble.LazyEnsembleModel(
+            [
+                _CountingClassifier(p0_map, classes, tag="c0"),
+                _CountingClassifier(p1_map, classes, tag="c1"),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=cfolds,
+            task="classification",
+            weight_shrinkage=0.5,
+        ).fit(Xc, yc)
+        d_c0 = distributions.CategoricalDistribution(
+            np.stack([p0_map[i] for i in range(18)]), np.array(classes)
+        )
+        d_c1 = distributions.CategoricalDistribution(
+            np.stack([p1_map[i] for i in range(18)]), np.array(classes)
+        )
+        sc = lazy.optimize_weights(
+            [d_c0, d_c1], yc, pooling=pooling, shrinkage=0.5
+        )
+        np.testing.assert_allclose(ens_c.weights_, sc.weights, atol=1e-12)
+        assert ens_c.weight_provenance_.shrinkage == 0.5
+
+    # Equal weights leave shrinkage=None; inf encodes strictly as "inf".
+    ens_eq = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.6, scale=0.9),
+        ],
+        pooling="linear",
+    ).fit(X_tr, y_tr)
+    assert ens_eq.weight_provenance_.shrinkage is None
+
+    ens_inf = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.6, scale=0.9),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=folds,
+        weight_shrinkage=math.inf,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_inf.weights_, [0.5, 0.5], atol=1e-15)
+    assert math.isinf(ens_inf.weight_provenance_.shrinkage)
+    strict_json = json.dumps(
+        ens_inf.provenance_["weight_learning"], allow_nan=False
+    )
+    assert json.loads(strict_json)["shrinkage"] == "inf"
+
+    # clone / get_params / set_params / legacy __setstate__.
+    params = ens_inf.get_params(deep=False)
+    assert math.isinf(params["weight_shrinkage"])
+    cloned = sklearn_base.clone(ens_inf)
+    assert math.isinf(cloned.weight_shrinkage)
+    cloned.set_params(weight_shrinkage=0.25)
+    assert cloned.weight_shrinkage == 0.25
+    state = ens_eq.__dict__.copy()
+    state.pop("weight_shrinkage")
+    restored = pickle.loads(pickle.dumps(ens_eq))
+    restored.__setstate__(state)
+    assert restored.weight_shrinkage == 0.0
+
+    # Early validation rejects invalid weight_shrinkage with 0 member fits.
+    err_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", err_log)
+    for bad_val in (-0.1, -math.inf, np.nan, True, "bad"):
+        bad = ensemble.LazyEnsembleModel(
+            [_CountingGaussian(tag="s0"), _CountingGaussian(tag="s1")],
+            pooling="linear",
+            weights="auto",
+            weight_shrinkage=bad_val,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="shrinkage"):
+            bad._check_task_support("regression")
+        with pytest.raises(ValueError, match="shrinkage"):
+            bad.fit(X_tr, y_tr)
+    assert err_log == {}
+
+
+def test_quantile_pool_convergence_polish_seeds():
+    def _make_members(kind: str, seed: int):
+        rng = np.random.default_rng(seed)
+        n_rows, n_members = 80, 4
+        y = rng.normal(size=n_rows) * 1.3
+        out = []
+        for _ in range(n_members):
+            loc = y * rng.uniform(0.2, 0.95) + rng.normal(
+                size=n_rows
+            ) * rng.uniform(0.2, 0.9)
+            sc = np.full(n_rows, rng.uniform(0.4, 1.2))
+            if kind == "h":
+                edges = np.linspace(-9.0, 9.0, 61)
+                centers = 0.5 * (edges[1:] + edges[:-1])
+                pdf = (
+                    np.exp(-0.5 * ((centers - loc[:, None]) / sc[:, None]) ** 2)
+                    + 1e-9
+                )
+                widths = np.diff(edges)
+                masses = pdf / (pdf * widths).sum(axis=1, keepdims=True)
+                out.append(distributions.HistogramDistribution(edges, masses))
+            else:
+                q = np.arange(1, 50) / 50.0
+                locs = loc[:, None] + sc[:, None] * stats.norm.ppf(q)
+                out.append(distributions.QuantileDistribution(q, locs))
+        return out, y
+
+    for kind, lam, seed in (
+        ("q", 1.0, 2),
+        ("h", 0.0, 36),
+        ("h", 0.1, 10),
+        ("h", 1.0, 2),
+    ):
+        members, y = _make_members(kind, seed)
+        res = lazy.optimize_weights(
+            members, y, pooling="quantile", shrinkage=lam
+        )
+        assert res.converged is True, f"{kind=} {lam=} {seed=}"
+        assert res.loss <= res.equal_loss + 1e-14
+
+        prob = _pool_weights._build_reg_problem(
+            members, y, "quantile", "auto", None, False, "raise"
+        )
+        u = np.full(4, 0.25, dtype=np.float64)
+        eq_l, g0, _ = prob.eval_fn(u, False)
+        pen_c = lam * max(eq_l, 0.0)
+        scale = max(abs(eq_l), float(np.max(np.abs(g0))), 2.0 * pen_c)
+        _, g_opt, _ = prob.eval_fn(res.weights, False)
+        pen_g = (g_opt + 2.0 * pen_c * (res.weights - u)) / scale
+        assert _pool_weights._kkt_gap(res.weights, pen_g) <= 1e-6
+
+        def pen_obj(w: np.ndarray, p=prob, pc=pen_c, sc=scale, un=u) -> float:
+            val, _, _ = p.eval_fn(np.asarray(w, dtype=np.float64), False)
+            diff = np.asarray(w, dtype=np.float64) - un
+            return float((val + pc * float(diff @ diff)) / sc)
+
+        ref = optimize.minimize(
+            pen_obj,
+            u,
+            method="SLSQP",
+            bounds=[(0.0, 1.0)] * 4,
+            constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
+            options={"ftol": 1e-14, "maxiter": 500},
+        )
+        w_ref = _pool_weights._project_simplex(ref.x)
+        np.testing.assert_allclose(res.weights, w_ref, atol=1e-4)
+        assert pen_obj(res.weights) <= pen_obj(w_ref) + 1e-11
