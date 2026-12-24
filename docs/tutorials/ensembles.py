@@ -176,14 +176,14 @@ results.round(3)
 # 0.710 for every model, and with 2,000 test rows each of these fractions is
 # uncertain by about 0.01, so all of them are close to calibrated at this
 # level, with the linear pool, the widest of the pools, covering slightly
-# more than 68%. A pool runs every member in full, so it takes longer than any
-# single member. The times come from a single run, and the first run of each
-# model also loads its weights. LimiX-2 warns above that it ran its members
-# without the key/value cache, since the caches would not fit safely in the
-# memory left on this 16 GB GPU (this changes the time, not the answers). To
-# see whether the differences in CRPS are larger than their noise, we compare
-# the geometric pool with each model row by row, and give the mean difference
-# with its standard error.
+# more than 68%. A pool runs every member in full. Its time is close to that of
+# TabFM alone, by far the slowest member, and the first run of each model also
+# loads its weights. The times come from a single run. LimiX-2 warns above that
+# it ran its members without the key/value cache, since the caches would not
+# fit safely in the memory left on this 16 GB GPU (this changes the time, not
+# the answers). To see whether the differences in CRPS are larger than their
+# noise, we compare the geometric pool with each model row by row, and give the
+# mean difference with its standard error.
 
 # %%
 for label in ["TabPFN-3.5", "LimiX-2", "TabFM"]:
