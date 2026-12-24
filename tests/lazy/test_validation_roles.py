@@ -116,13 +116,13 @@ def _install_role_tracer(
             trace.pipeline_fit_rows.append(frozenset(int(i) for i in X.index))
         return orig_pipeline_fit(self, X, y, **params)
 
-    def traced_fit_through(self, X, y, later, model):
+    def traced_fit_through(self, X, y, later, model, params_for):
         row_ids = [int(i) for i in X.index]
         state["in_fit_through"] = True
         state["full_row_ids"] = row_ids
         state["last_joined"] = None
         try:
-            return orig_fit_through(self, X, y, later, model)
+            return orig_fit_through(self, X, y, later, model, params_for)
         finally:
             state["in_fit_through"] = False
             state["full_row_ids"] = None
@@ -605,8 +605,8 @@ def test_kept_network_transform_matches_fit_through_and_default_keeps_context(
     captured: list[pd.DataFrame] = []
     orig_fit_through = tabularizer.Tabularizer._fit_through
 
-    def capture_fit_through(self, X_in, y_in, later, model):
-        out = orig_fit_through(self, X_in, y_in, later, model)
+    def capture_fit_through(self, X_in, y_in, later, model, params_for):
+        out = orig_fit_through(self, X_in, y_in, later, model, params_for)
         captured.append(out)
         return out
 

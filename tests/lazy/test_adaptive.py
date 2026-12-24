@@ -853,10 +853,15 @@ def test_routed_metadata_reaches_a_model_behind_a_trained_reducer(model, data):
         )
         pipe = lazy.make_pipeline(_pipeline(model, n_steps=1)[0], weighted)
         pipe.fit(X, y, sample_weight=weights)
-    # With them before the training, without them on the support rows, for
-    # the default's score and after the training.
+    # With them before the training, sliced on the support rows, for the
+    # default's score, and after the training.
+    assert len(seen) == 4
     np.testing.assert_array_equal(seen[0], weights)
-    assert seen[1:] == [None, None, None]
+    for sliced in seen[1:3]:
+        assert sliced is not None
+        assert 0 < len(sliced) < len(weights)
+        assert np.isin(sliced, weights).all()
+    np.testing.assert_array_equal(seen[3], weights[pipe[0].context_rows_])
     assert np.isfinite(pipe.predict(X, method="mode")).all()
 
 
@@ -1564,7 +1569,8 @@ class _ArrayStep(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def transform(self, X):
         return np.asarray(X, dtype=np.float64)
 
-    def _fit_through(self, X, y, later, model):
+    def _fit_through(self, X, y, later, model, params_for):
+        del later, model, params_for
         self.context_rows_ = np.arange(1, len(y))
         return self.transform(X)
 
