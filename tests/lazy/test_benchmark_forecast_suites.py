@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import pathlib
+import re
 import sys
 from typing import Any
 
@@ -431,3 +433,12 @@ def test_decision_rule_reaches_all_four_branches(suite_mods: Any) -> None:
     assert oom["arms"]["stats+chronos-bolt-small"]["verdict"] == (
         "descriptive_only"
     )
+
+
+def test_common_setup_records_full_40_hex_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(BENCHMARKS))
+    common: Any = importlib.import_module("_common")
+    commit = common.setup(root=ROOT)["commit"]
+    assert re.search(r"[0-9a-f]{40}", commit) is not None

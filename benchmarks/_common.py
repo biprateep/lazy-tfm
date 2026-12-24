@@ -81,7 +81,7 @@ def setup(*backends: str, root: pathlib.Path | None = None) -> dict[str, str]:
     import torch  # noqa: PLC0415 - every backend's extra installs it.
 
     commit = subprocess.run(
-        ["git", "describe", "--always", "--dirty"],
+        ["git", "describe", "--always", "--dirty", "--abbrev=40"],
         capture_output=True,
         text=True,
         check=False,
