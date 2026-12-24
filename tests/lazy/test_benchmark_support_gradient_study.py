@@ -553,6 +553,17 @@ def test_summary_rules_and_oom_handling():
     assert "fallback_refits (n=12): both=1, one=2" in rep_fb
     assert "best_val_loss=-0.5000" in rep_fb
 
+    # S3: status="ok" with NaN or <= 0 crps on one of two refits -> undecided.
+    for bad_val in (float("nan"), 0.0, -0.1):
+        df_bad = df_win.copy()
+        df_bad.loc[0, "crps"] = bad_val
+        res_bad = summary_mod.summarize_results(
+            df_bad, expected_slots=exp_win, n_boot=200
+        )
+        assert res_bad["verdict"] == "undecided"
+        assert str(df_bad.loc[0, "dataset"]) in res_bad["reason"]
+        assert res_bad["invalid_score_rows"]
+
 
 def test_dry_run_offline(monkeypatch):
     pytest.importorskip("torch")

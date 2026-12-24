@@ -247,6 +247,19 @@ def summarize_results(
         }
 
     ok_df = classified["ok_df"]
+    bad_scores = _common.find_invalid_scores(
+        ok_df, score_col="crps", key_cols=KEY_COLS
+    )
+    if bad_scores:
+        return {
+            "verdict": "undecided",
+            "reason": (
+                f"{len(bad_scores)} ok row(s) with non-finite or non-positive"
+                f" crps (first: {bad_scores[0]})"
+            ),
+            "invalid_score_rows": bad_scores,
+            **counts,
+        }
     complete_s = _paired_rate_stats(ok_df, (0.0,), n_boot=n_boot, seed=seed)
     rem_25 = _paired_rate_stats(ok_df, (0.25,), n_boot=n_boot, seed=seed + 1)
     rem_50 = _paired_rate_stats(ok_df, (0.50,), n_boot=n_boot, seed=seed + 2)
@@ -262,6 +275,17 @@ def summarize_results(
         return {
             "verdict": "undecided",
             "reason": "no matched clean/corrupted pairs for required slices",
+            **counts,
+        }
+    exp_tables = {str(s[0]) for s in expected_slots}
+    surv_tables = set(complete_s["by_table"]) & set(rem_comb["by_table"])
+    cov_ok, cov_msg = _common.check_surviving_tables(
+        exp_tables, surv_tables, label="tables"
+    )
+    if not cov_ok:
+        return {
+            "verdict": "undecided",
+            "reason": str(cov_msg),
             **counts,
         }
 

@@ -389,7 +389,13 @@ def _weighted_patch_reduction(
     n_boot: int,
     seed: int,
 ) -> dict[str, Any]:
-    """Computes weighted % CRPS reduction and whole-patch bootstrap 95% CI."""
+    """Computes weighted % CRPS reduction and whole-patch bootstrap 95% CI.
+
+    Paired CRPS reductions are weighted by patch test-row count (``n_test``),
+    i.e., ``100 * sum(n_test * (crps_b - crps_a)) / sum(n_test * crps_b)``,
+    with whole-patch bootstrap resampling for the 95% CI, matching the protocol
+    clarification on #582.
+    """
     lut_a = _slot_lookup(df_a)
     lut_b = _slot_lookup(df_b)
     shared = sorted(
