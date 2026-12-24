@@ -678,6 +678,61 @@ def test_t5_stack_final_layer_norm_and_pretrained_parity(
     assert 0.5 < np.std(l3_block) / np.std(l6_block) < 2.0
 
 
+def test_precomputed_encoder_allows_partial_nan_rejects_inf(
+    blp_mods: Any,
+) -> None:
+    b_mod, _ = blp_mods
+    rng = np.random.default_rng(19)
+    n_tr, n_te = 16, 6
+    stats_tr = {"s": rng.normal(size=(n_tr, 4))}
+    stats_te = {"s": rng.normal(size=(n_te, 4))}
+    stats_tr["s"][2, 1] = np.nan
+    stats_te["s"][1, 3] = np.nan
+    bolt_tr = {"s": rng.normal(size=(n_tr, 10))}
+    bolt_te = {"s": rng.normal(size=(n_te, 10))}
+    bolt_tr["s"][4, 0] = np.nan
+    bolt_te["s"][0, 5] = np.nan
+    X_tr = pd.DataFrame(
+        {
+            "meta": rng.normal(size=n_tr),
+            "s": [np.zeros((8, 1)) for _ in range(n_tr)],
+        }
+    )
+    X_te = pd.DataFrame(
+        {
+            "meta": rng.normal(size=n_te),
+            "s": [np.zeros((8, 1)) for _ in range(n_te)],
+        }
+    )
+    got_tr, got_te = b_mod._build_table_features(
+        X_tr,
+        X_te,
+        ("s",),
+        stats_tr,
+        stats_te,
+        bolt_tr,
+        bolt_te,
+        candidate_columns=4,
+        seed=0,
+    )
+    raw_cols = [c for c in got_tr.columns if "__raw__" in c]
+    cand_cols = [c for c in got_tr.columns if "__cand__" in c]
+    assert len(raw_cols) == 4
+    assert len(cand_cols) == 4
+    assert got_tr.shape == (n_tr, 1 + 4 + 4)
+    assert got_te.shape == (n_te, 1 + 4 + 4)
+    assert np.isnan(got_tr[raw_cols].iloc[2, 1])
+    assert np.isnan(got_te[raw_cols].iloc[1, 3])
+
+    enc = b_mod._PrecomputedEncoder({"tr": stats_tr["s"]})
+    with pytest.raises(ValueError, match="infinite"):
+        enc._checked(np.array([[1.0, np.inf]]), 1, 2)
+    with pytest.raises(ValueError, match="infinite"):
+        enc._checked(np.array([[1.0, -np.inf]]), 1, 2)
+    with pytest.raises(ValueError, match="expected"):
+        enc._checked(np.array([[1.0, 2.0, 3.0]]), 1, 2)
+
+
 def test_dry_run_all_stages(
     blp_mods: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:

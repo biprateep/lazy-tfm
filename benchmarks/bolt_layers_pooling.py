@@ -429,6 +429,23 @@ class _PrecomputedEncoder(_base.BaseEncoder):
             out[i] = self.matrices[split_key][row_idx]
         return out
 
+    def _checked(
+        self, rows: Any, n_items: int, width: int
+    ) -> np.ndarray[Any, Any]:
+        """Checks shape and rejects infinities while preserving ``NaN``s."""
+        arr = np.asarray(rows, dtype=np.float64)
+        expected = (n_items, width)
+        if arr.shape != expected:
+            raise ValueError(
+                f"{type(self).__name__}._encode returned shape {arr.shape}"
+                f" for {n_items} items; expected {expected}"
+            )
+        if np.isinf(arr).any():
+            raise ValueError(
+                f"{type(self).__name__}._encode returned infinite values"
+            )
+        return arr
+
 
 def _build_table_features(
     X_tr: pd.DataFrame,
