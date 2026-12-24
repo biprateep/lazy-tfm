@@ -3529,6 +3529,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     params_for,
                     support_pool=support_pool,
                     groups=groups,
+                    resample_queries=reducer.resample_queries,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -3557,6 +3558,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     bool(np.isnan(fill)),
                     floor,
                     support_pool=support_pool,
+                    groups=(None if groups is None else np.asarray(groups)),
+                    chronological=provenance.chronological,
                 )
         finally:
             training.train(False)
@@ -3568,7 +3571,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # target.
         trained = found is not None and self.best_step_ > 0
         self.context_rows_ = np.setdiff1d(
-            np.arange(len(y)), parts[1] if trained else []
+            np.arange(len(y)),
+            parts[1] if (trained and not reducer.resample_queries) else [],
         )
         if found is not None:
             self._map = found
@@ -3636,6 +3640,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         *,
         support_pool: _typing.IntArray | None = None,
         groups: Any = None,
+        resample_queries: bool = False,
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
@@ -3674,6 +3679,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             support_pool: Optional uncapped support row positions matching
                 ``parts``; defaults to rows outside ``parts[1:]``.
             groups: Optional 1-D group labels of length ``len(y)``.
+            resample_queries: If ``True``, score the default on ``support``
+                alone to match the deployed full-context ratio.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -3727,8 +3734,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 **params_for(name, fitting),
             )
             table = refitted.transform(table)
-        reads = _adaptive.default_context(
-            support, queries, len(y), random_state
+        reads = (
+            support
+            if resample_queries
+            else _adaptive.default_context(
+                support, queries, len(y), random_state
+            )
         )
         model_name, estimator = model
         scorer = sklearn_base.clone(estimator).fit(

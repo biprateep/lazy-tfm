@@ -386,6 +386,14 @@ step 0, which read no target. With the defaults, a trained network's model
 reads 80% of the rows. A pipeline fitted before `context_rows_` existed has
 none, and its model read every row.
 
+Setting `resample_queries=True` draws disjoint support and query episodes
+afresh at each training step from all training rows, keeping validation rows
+and any purged gaps apart while honoring grouped and chronological splits.
+During validation, both the default comparison and the network read the
+support rows. After the choice, a kept network's deployed model reads every
+row. The default `resample_queries=False` leaves fixed support and query
+pools unchanged.
+
 ## Cost and limits
 
 - Each step runs the model's forward pass on its training queries, with their
