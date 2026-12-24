@@ -434,41 +434,62 @@ def _build_table_features(
     X_tr: pd.DataFrame,
     X_te: pd.DataFrame,
     time_cols: Sequence[str],
-    stats_tr: np.ndarray[Any, Any] | None,
-    stats_te: np.ndarray[Any, Any] | None,
-    bolt_tr: np.ndarray[Any, Any] | None,
-    bolt_te: np.ndarray[Any, Any] | None,
+    stats_tr_by_col: Mapping[str, np.ndarray[Any, Any]] | None,
+    stats_te_by_col: Mapping[str, np.ndarray[Any, Any]] | None,
+    bolt_tr_by_col: Mapping[str, np.ndarray[Any, Any]] | None,
+    bolt_te_by_col: Mapping[str, np.ndarray[Any, Any]] | None,
     *,
     candidate_columns: int,
     seed: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Combines tabular columns, raw stats, and PCA-reduced Bolt block."""
-    base_tr = X_tr.drop(columns=list(time_cols)).reset_index(drop=True)
-    base_te = X_te.drop(columns=list(time_cols)).reset_index(drop=True)
-    pieces_tr = [base_tr]
-    pieces_te = [base_te]
-    if stats_tr is not None and stats_te is not None:
-        s_cols = [f"stats__e{i}" for i in range(stats_tr.shape[1])]
-        pieces_tr.append(pd.DataFrame(stats_tr, columns=s_cols))
-        pieces_te.append(pd.DataFrame(stats_te, columns=s_cols))
-    if bolt_tr is not None and bolt_te is not None:
-        tab = lazy.Tabularizer(
-            {"bolt": _PrecomputedEncoder({"tr": bolt_tr, "te": bolt_te})},
-            n_columns=candidate_columns,
-            reducer="pca",
-            random_state=seed,
-        )
-        tr_idx = pd.DataFrame(
-            {"bolt": [("tr", i) for i in range(len(bolt_tr))]}
-        )
-        te_idx = pd.DataFrame(
-            {"bolt": [("te", i) for i in range(len(bolt_te))]}
-        )
-        pieces_tr.append(tab.fit_transform(tr_idx).reset_index(drop=True))
-        pieces_te.append(tab.transform(te_idx).reset_index(drop=True))
+    """Combines tabular columns, raw stats, and shared-budget per-col PCA.
+
+    Mirrors ``time_combinations._build_pipeline`` by passing one encoder per
+    time column into a single :class:`lazy.Tabularizer` with
+    ``columns="share", method="pca"`` on candidate columns and ``columns=None``
+    on raw statistics.
+    """
+    tr_frame = X_tr.drop(columns=list(time_cols)).reset_index(drop=True)
+    te_frame = X_te.drop(columns=list(time_cols)).reset_index(drop=True)
+    n_tr = len(tr_frame)
+    n_te = len(te_frame)
+    cols_spec: dict[Any, Any] = {}
+    extra_tr: dict[str, Any] = {}
+    extra_te: dict[str, Any] = {}
+    for col in time_cols:
+        if stats_tr_by_col is not None and stats_te_by_col is not None:
+            raw_key = f"{col}__raw"
+            cols_spec[raw_key] = lazy.Source(
+                _PrecomputedEncoder(
+                    {"tr": stats_tr_by_col[col], "te": stats_te_by_col[col]}
+                ),
+                columns=None,
+            )
+            extra_tr[raw_key] = [("tr", i) for i in range(n_tr)]
+            extra_te[raw_key] = [("te", i) for i in range(n_te)]
+        if bolt_tr_by_col is not None and bolt_te_by_col is not None:
+            cand_key = f"{col}__cand"
+            cols_spec[cand_key] = lazy.Source(
+                _PrecomputedEncoder(
+                    {"tr": bolt_tr_by_col[col], "te": bolt_te_by_col[col]}
+                ),
+                columns="share",
+                method="pca",
+            )
+            extra_tr[cand_key] = [("tr", i) for i in range(n_tr)]
+            extra_te[cand_key] = [("te", i) for i in range(n_te)]
+    tr_in = pd.concat([tr_frame, pd.DataFrame(extra_tr)], axis=1)
+    te_in = pd.concat([te_frame, pd.DataFrame(extra_te)], axis=1)
+    n_columns = candidate_columns if bolt_tr_by_col is not None else None
+    tab = lazy.Tabularizer(
+        cols_spec,
+        n_columns=n_columns,
+        table="keep",
+        random_state=seed,
+    )
     return (
-        pd.concat(pieces_tr, axis=1),
-        pd.concat(pieces_te, axis=1),
+        tab.fit_transform(tr_in).reset_index(drop=True),
+        tab.transform(te_in).reset_index(drop=True),
     )
 
 
@@ -476,17 +497,17 @@ def _extract_stats_raw(
     X_tr: pd.DataFrame,
     X_te: pd.DataFrame,
     time_cols: Sequence[str],
-) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-    """Computes unreduced ``lazy.time.Statistics`` on raw series columns."""
-    tr_parts: list[np.ndarray[Any, Any]] = []
-    te_parts: list[np.ndarray[Any, Any]] = []
+) -> tuple[dict[str, np.ndarray[Any, Any]], dict[str, np.ndarray[Any, Any]]]:
+    """Computes unreduced ``lazy.time.Statistics`` per raw series column."""
+    tr_by_col: dict[str, np.ndarray[Any, Any]] = {}
+    te_by_col: dict[str, np.ndarray[Any, Any]] = {}
     for col in time_cols:
         enc = lazy_time.Statistics()
-        tr_parts.append(
-            np.asarray(enc.fit_transform(X_tr[col]), dtype=np.float64)
+        tr_by_col[col] = np.asarray(
+            enc.fit_transform(X_tr[col]), dtype=np.float64
         )
-        te_parts.append(np.asarray(enc.transform(X_te[col]), dtype=np.float64))
-    return np.concatenate(tr_parts, axis=1), np.concatenate(te_parts, axis=1)
+        te_by_col[col] = np.asarray(enc.transform(X_te[col]), dtype=np.float64)
+    return tr_by_col, te_by_col
 
 
 def _resample_if_needed(
@@ -797,7 +818,7 @@ def _load_split_data(
     }
 
 
-def _extract_concat_bolt(
+def _extract_bolt_by_col(
     tr_rs: Mapping[str, list[Any]],
     te_rs: Mapping[str, list[Any]],
     time_cols: Sequence[str],
@@ -805,13 +826,16 @@ def _extract_concat_bolt(
     *,
     batch_size: int,
     device: str,
-) -> tuple[dict[str, np.ndarray[Any, Any]], dict[str, np.ndarray[Any, Any]]]:
-    """Extracts Bolt arrays across all ``time_cols`` in one pass per col."""
-    tr_parts: dict[str, list[np.ndarray[Any, Any]]] = {
-        s.name: [] for s in bolt_specs
+) -> tuple[
+    dict[str, dict[str, np.ndarray[Any, Any]]],
+    dict[str, dict[str, np.ndarray[Any, Any]]],
+]:
+    """Extracts Bolt arrays per time column in one forward pass per column."""
+    tr_by_arm: dict[str, dict[str, np.ndarray[Any, Any]]] = {
+        s.name: {} for s in bolt_specs
     }
-    te_parts: dict[str, list[np.ndarray[Any, Any]]] = {
-        s.name: [] for s in bolt_specs
+    te_by_arm: dict[str, dict[str, np.ndarray[Any, Any]]] = {
+        s.name: {} for s in bolt_specs
     }
     for col in time_cols:
         first_valid = next(
@@ -832,12 +856,9 @@ def _extract_concat_bolt(
             device=device,
         )
         for spec in bolt_specs:
-            tr_parts[spec.name].append(both[spec.name][:n_tr])
-            te_parts[spec.name].append(both[spec.name][n_tr:])
-    return (
-        {k: np.concatenate(v, axis=1) for k, v in tr_parts.items()},
-        {k: np.concatenate(v, axis=1) for k, v in te_parts.items()},
-    )
+            tr_by_arm[spec.name][col] = both[spec.name][:n_tr]
+            te_by_arm[spec.name][col] = both[spec.name][n_tr:]
+    return tr_by_arm, te_by_arm
 
 
 def _run_dataset_arms(
@@ -971,29 +992,48 @@ def _run_dataset_arms(
     need_stats = any(
         arm == "stats" or not parse_arm(arm).only for arm in needed_arms
     )
-    stats_tr: np.ndarray[Any, Any] | None = None
-    stats_te: np.ndarray[Any, Any] | None = None
+    stats_tr: dict[str, np.ndarray[Any, Any]] | None = None
+    stats_te: dict[str, np.ndarray[Any, Any]] | None = None
+    stats_err: str | None = None
+    stats_peaks: dict[str, float] = {}
     if need_stats:
-        stats_tr, stats_te = _extract_stats_raw(
-            data["X_tr"], data["X_te"], data["time_cols"]
-        )
-    bolt_tr: dict[str, np.ndarray[Any, Any]] = {}
-    bolt_te: dict[str, np.ndarray[Any, Any]] = {}
+        try:
+            with _common.peak_memory() as stats_peaks:
+                stats_tr, stats_te = _extract_stats_raw(
+                    data["X_tr"], data["X_te"], data["time_cols"]
+                )
+        except Exception as err:  # noqa: BLE001 - record extraction failure.
+            traceback.print_exc()
+            stats_err = _common.message(err)
+            lazy.clear_model_cache()
+            gc.collect()
+
+    bolt_tr: dict[str, dict[str, np.ndarray[Any, Any]]] = {}
+    bolt_te: dict[str, dict[str, np.ndarray[Any, Any]]] = {}
+    bolt_err: str | None = None
+    bolt_peaks: dict[str, float] = {}
     if bolt_specs:
-        tr_rs, te_rs = _resample_if_needed(
-            data["X_tr"],
-            data["X_te"],
-            data["time_cols"],
-            needs_resample=data["needs_resample"],
-        )
-        bolt_tr, bolt_te = _extract_concat_bolt(
-            tr_rs,
-            te_rs,
-            data["time_cols"],
-            bolt_specs,
-            batch_size=args.batch_size,
-            device=args.device,
-        )
+        try:
+            with _common.peak_memory() as bolt_peaks:
+                tr_rs, te_rs = _resample_if_needed(
+                    data["X_tr"],
+                    data["X_te"],
+                    data["time_cols"],
+                    needs_resample=data["needs_resample"],
+                )
+                bolt_tr, bolt_te = _extract_bolt_by_col(
+                    tr_rs,
+                    te_rs,
+                    data["time_cols"],
+                    bolt_specs,
+                    batch_size=args.batch_size,
+                    device=args.device,
+                )
+        except Exception as err:  # noqa: BLE001 - record extraction failure.
+            traceback.print_exc()
+            bolt_err = _common.message(err)
+            lazy.clear_model_cache()
+            gc.collect()
 
     for spec in args.models:
         bk, ver, pj = _common.model_identity(spec, params)
@@ -1014,6 +1054,30 @@ def _run_dataset_arms(
                 use_stats = is_stats_only or (
                     parsed is not None and not parsed.only
                 )
+                if use_stats and stats_err is not None:
+                    _emit(
+                        out,
+                        done,
+                        key,
+                        sb,
+                        arm=arm,
+                        status="error",
+                        error=stats_err,
+                        **stats_peaks,
+                    )
+                    continue
+                if not is_stats_only and bolt_err is not None:
+                    _emit(
+                        out,
+                        done,
+                        key,
+                        sb,
+                        arm=arm,
+                        status="error",
+                        error=bolt_err,
+                        **bolt_peaks,
+                    )
+                    continue
                 lazy.clear_model_cache()
                 gc.collect()
                 peaks: dict[str, float] = {}

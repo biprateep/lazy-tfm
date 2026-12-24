@@ -343,12 +343,18 @@ def select_stage1_winner(
             seed=seed,
         )
 
-    # Check if an interaction arm L*-P* should be screened.
+    complete_arms = {
+        arm: info
+        for arm, info in arm_stats.items()
+        if info["complete"] and math.isfinite(info["mean"])
+    }
+
+    # Check if an interaction arm L*-P* should be screened (complete only).
     best_layer: tuple[str, float] | None = None
     best_pool: tuple[str, float] | None = None
-    for arm, info in arm_stats.items():
+    for arm, info in complete_arms.items():
         parsed = _split_arm_label(arm)
-        if parsed is None or not math.isfinite(info["mean"]):
+        if parsed is None:
             continue
         layers, pool, _ = parsed
         gain = float(info["mean"])
@@ -362,18 +368,23 @@ def select_stage1_winner(
     recommended_interaction: str | None = None
     if best_layer is not None and best_pool is not None:
         cand = f"{best_layer[0]}-{best_pool[0]}"
-        if cand not in arm_stats:
+        if cand not in complete_arms:
             recommended_interaction = cand
 
-    complete_arms = {
-        arm: info
-        for arm, info in arm_stats.items()
-        if info["complete"] and math.isfinite(info["mean"])
-    }
+    missing_base = [
+        arm for arm in BASE_CANDIDATE_ARMS if arm not in complete_arms
+    ]
+    selection_complete = (
+        not missing_base
+        and recommended_interaction is None
+        and bool(complete_arms)
+    )
     if not complete_arms:
         return {
             "status": "incomplete",
             "winner": None,
+            "selection_complete": False,
+            "missing_base": missing_base,
             "recommended_interaction": recommended_interaction,
             "arms": arm_stats,
         }
@@ -391,6 +402,8 @@ def select_stage1_winner(
         "status": status,
         "winner": winner,
         "winner_gain": win_gain,
+        "selection_complete": selection_complete,
+        "missing_base": missing_base,
         "recommended_interaction": recommended_interaction,
         "arms": arm_stats,
     }
@@ -549,7 +562,11 @@ def summarize_frames(
             "n_boot": n_boot,
             "seed": seed,
         }
-    if stage1.get("status") == "stop_early" and winner is None:
+    if (
+        stage1.get("selection_complete")
+        and stage1.get("status") == "stop_early"
+        and winner is None
+    ):
         return {
             "stage1": stage1,
             "winner": chosen,
@@ -672,6 +689,26 @@ def summarize_frames(
             reasons.extend(
                 f"unmet: {name}" for name, ok in checks.items() if not ok
             )
+
+    if stage1.get("selection_complete"):
+        if stage1.get("status") == "stop_early":
+            reasons.insert(
+                0,
+                f"Stage 1 stopped early (best arm {stage1['winner']} gained "
+                f"{stage1['winner_gain']:+.4f} < +{STAGE1_MIN_GAIN:.3f})",
+            )
+            verdict = "undecided"
+        elif stage1.get("winner") != chosen:
+            reasons.insert(
+                0,
+                f"Stage 1 selected {stage1['winner']!r}, which disagrees "
+                f"with --winner {chosen!r}",
+            )
+            verdict = "undecided"
+    else:
+        reasons.insert(0, "no complete Stage 1 selection rows")
+        if verdict == "improves":
+            verdict = "undecided"
 
     return {
         "stage1": stage1,

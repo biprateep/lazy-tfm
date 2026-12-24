@@ -268,6 +268,18 @@ def test_family_weighting_prevents_wiimote_dominance(blp_mods: Any) -> None:
     assert res["verdict"] != "improves"
 
 
+def _make_stage1_rows(
+    s_mod: Any,
+    *,
+    winner: str = "L3-mean",
+    win_delta: float = 0.02,
+) -> list[dict[str, Any]]:
+    deltas = {arm: -0.002 for arm in s_mod.BASE_CANDIDATE_ARMS}
+    deltas[s_mod.REFERENCE_ARM] = 0.0
+    deltas[winner] = win_delta
+    return _make_cls_rows(s_mod, s_mod.SELECTION_FAMILIES, deltas)
+
+
 def test_stage2_verdict_branches(blp_mods: Any) -> None:
     _, s_mod = blp_mods
 
@@ -277,12 +289,23 @@ def test_stage2_verdict_branches(blp_mods: Any) -> None:
         override: dict[str, dict[str, float]] | None = None,
         reg_kwargs: dict[str, Any] | None = None,
         drop_icl: bool = False,
+        stage1_winner: str | None = "L3-mean",
+        stage1_gain: float = 0.02,
     ) -> dict[str, Any]:
-        rows = _make_cls_rows(
-            s_mod,
-            s_mod.CONFIRMATION_FAMILIES,
-            {"L6-mean": 0.0, "L3-mean": pfn_delta, "stats": -0.02},
-            family_override=override,
+        rows: list[dict[str, Any]] = []
+        if stage1_winner is not None:
+            rows.extend(
+                _make_stage1_rows(
+                    s_mod, winner=stage1_winner, win_delta=stage1_gain
+                )
+            )
+        rows.extend(
+            _make_cls_rows(
+                s_mod,
+                s_mod.CONFIRMATION_FAMILIES,
+                {"L6-mean": 0.0, "L3-mean": pfn_delta, "stats": -0.02},
+                family_override=override,
+            )
         )
         if not drop_icl:
             rows.extend(
@@ -311,9 +334,238 @@ def test_stage2_verdict_branches(blp_mods: Any) -> None:
         _full(reg_kwargs={"only_pl_mult": 1.03})["verdict"]
         == "regression_disagrees"
     )
+    # Stage 1 enforcement: --winner cannot bypass Stage 1.
+    mismatch = _full(stage1_winner="L4-mean")
+    assert mismatch["verdict"] == "undecided"
+    assert any("disagrees with --winner" in r for r in mismatch["reasons"])
+    early = _full(stage1_gain=0.002)
+    assert early["verdict"] == "undecided"
+    assert any("stopped early" in r for r in early["reasons"])
+    no_s1 = _full(stage1_winner=None)
+    assert no_s1["verdict"] == "undecided"
+    assert "no complete Stage 1 selection rows" in no_s1["reasons"]
     text = s_mod.format_summary(_full())
     assert "Verdict: improves" in text
     assert "13 fam" in text
+
+
+def test_interaction_ignores_incomplete_arms(blp_mods: Any) -> None:
+    _, s_mod = blp_mods
+    rows = _make_cls_rows(
+        s_mod,
+        s_mod.SELECTION_FAMILIES,
+        {"L6-mean": 0.0, "L3-mean": 0.02, "L6-stats": 0.02},
+    )
+    # Drop one seed of L3-mean so it is incomplete.
+    dropped = False
+    filtered: list[dict[str, Any]] = []
+    for row in rows:
+        if not dropped and row["arm"] == "L3-mean" and row["seed"] == 2:
+            dropped = True
+            continue
+        filtered.append(row)
+    res = s_mod.select_stage1_winner(pd.DataFrame(filtered), n_boot=200)
+    assert res["arms"]["L3-mean"]["complete"] is False
+    assert res["recommended_interaction"] is None
+
+
+def test_multi_col_pca_matches_time_combinations(blp_mods: Any) -> None:
+    pytest.importorskip("torch")
+    b_mod, _ = blp_mods
+    tc = b_mod.tc
+    rng = np.random.default_rng(123)
+    n_tr, n_te = 40, 12
+    X_tr = pd.DataFrame(
+        {
+            "meta": rng.normal(size=n_tr),
+            "band_a": [rng.normal(size=(24, 1)) for _ in range(n_tr)],
+            "band_b": [rng.normal(size=(24, 1)) for _ in range(n_tr)],
+        }
+    )
+    X_te = pd.DataFrame(
+        {
+            "meta": rng.normal(size=n_te),
+            "band_a": [rng.normal(size=(24, 1)) for _ in range(n_te)],
+            "band_b": [rng.normal(size=(24, 1)) for _ in range(n_te)],
+        }
+    )
+    time_cols = ("band_a", "band_b")
+    stats_tr, stats_te = b_mod._extract_stats_raw(X_tr, X_te, time_cols)
+    bolt_tr = {
+        "band_a": rng.normal(size=(n_tr, 18)),
+        "band_b": rng.normal(size=(n_tr, 18)),
+    }
+    bolt_te = {
+        "band_a": rng.normal(size=(n_te, 18)),
+        "band_b": rng.normal(size=(n_te, 18)),
+    }
+    got_tr, got_te = b_mod._build_table_features(
+        X_tr,
+        X_te,
+        time_cols,
+        stats_tr,
+        stats_te,
+        bolt_tr,
+        bolt_te,
+        candidate_columns=7,
+        seed=0,
+    )
+
+    class _FixedBolt(b_mod._PrecomputedEncoder):
+        def _encode(self, items: list[Any]) -> np.ndarray[Any, Any]:
+            return super()._encode(items)
+
+    def _build_tc() -> tuple[pd.DataFrame, pd.DataFrame]:
+        pipe, suffixes = tc._build_pipeline(
+            "+bolt-small",
+            time_cols,
+            needs_resample=False,
+            n_channels=1,
+            model_spec="tabpfn:v3.5",
+            params={},
+            task="regression",
+            seed=0,
+            reducer="pca",
+            candidate_columns=7,
+            standalone_columns=120,
+            max_stats_columns=None,
+            mantis_pooling="mean",
+            minirocket_kernels=168,
+            max_cross_channel=20,
+            dry_run=True,
+        )
+        tab = pipe.steps[0][1]
+        cols_map = dict(tab.columns)
+        for col in time_cols:
+            cols_map[f"{col}__cand"] = tc.lazy.Source(
+                _FixedBolt({"tr": bolt_tr[col], "te": bolt_te[col]}),
+                columns="share",
+                method="pca",
+            )
+        tab = tc.lazy.Tabularizer(
+            cols_map,
+            n_columns=tab.n_columns,
+            table=tab.table,
+            random_state=tab.random_state,
+        )
+        tr_idx = pd.DataFrame({"meta": X_tr["meta"]})
+        te_idx = pd.DataFrame({"meta": X_te["meta"]})
+        for col in time_cols:
+            tr_idx[f"{col}__raw"] = X_tr[col]
+            te_idx[f"{col}__raw"] = X_te[col]
+            tr_idx[f"{col}__cand"] = [("tr", i) for i in range(n_tr)]
+            te_idx[f"{col}__cand"] = [("te", i) for i in range(n_te)]
+        del suffixes
+        return (
+            tab.fit_transform(tr_idx).reset_index(drop=True),
+            tab.transform(te_idx).reset_index(drop=True),
+        )
+
+    ref_tr, ref_te = _build_tc()
+    got_cand = [c for c in got_tr.columns if "__cand__" in c]
+    ref_cand = [c for c in ref_tr.columns if "__cand__" in c]
+    assert got_cand == ref_cand
+    assert len(got_cand) == 7
+    assert got_tr.shape == ref_tr.shape
+    assert np.allclose(
+        got_tr.to_numpy(dtype=float), ref_tr.to_numpy(dtype=float), atol=1e-12
+    )
+    assert np.allclose(
+        got_te.to_numpy(dtype=float), ref_te.to_numpy(dtype=float), atol=1e-12
+    )
+
+
+def test_extraction_error_records_rows_and_continues(
+    blp_mods: Any, tmp_path: pathlib.Path
+) -> None:
+    pytest.importorskip("torch")
+    b_mod, _ = blp_mods
+    tc = b_mod.tc
+    rng = np.random.default_rng(5)
+
+    def _split(name: str) -> dict[str, Any]:
+        return {
+            "task": "classification",
+            "source": name,
+            "target": "",
+            "X_tr": pd.DataFrame(
+                {"series": [rng.normal(size=(24, 1)) for _ in range(12)]}
+            ),
+            "y_tr": pd.Categorical([i % 2 for i in range(12)], [0, 1]),
+            "X_te": pd.DataFrame(
+                {"series": [rng.normal(size=(24, 1)) for _ in range(6)]}
+            ),
+            "y_te": pd.Categorical([i % 2 for i in range(6)], [0, 1]),
+            "tr_pos": np.arange(12),
+            "te_pos": np.arange(6),
+            "time_cols": ("series",),
+            "n_channels": 1,
+            "is_irregular": False,
+            "median_length": 24.0,
+            "needs_resample": False,
+            "scale": None,
+            "scale_method": "",
+            "excluded_reason": None,
+        }
+
+    calls: list[str] = []
+
+    def _fake_bolt(
+        tr_rs: Any,
+        te_rs: Any,
+        time_cols: Any,
+        bolt_specs: Any,
+        **_kwargs: Any,
+    ) -> Any:
+        del tr_rs, te_rs, time_cols
+        calls.append("bolt")
+        if len(calls) == 1:
+            raise RuntimeError("simulated OOM")
+        return (
+            {s.name: {"series": rng.normal(size=(12, 6))} for s in bolt_specs},
+            {s.name: {"series": rng.normal(size=(6, 6))} for s in bolt_specs},
+        )
+
+    args = b_mod._parser().parse_args(
+        ["--stage", "selection", "--seeds", "0", "--models", "tabpfn:v3.5"]
+    )
+    out = tmp_path / "err_test.csv"
+    mpath = tmp_path / "err_test.csv.manifest.json"
+    manifest: dict[str, Any] = {"run": "r0", "datasets": {}}
+    done: set[tuple[Any, ...]] = set()
+    with (
+        mock.patch.object(
+            b_mod, "_load_split_data", side_effect=lambda _s, n, _a: _split(n)
+        ),
+        mock.patch.object(b_mod, "_extract_bolt_by_col", _fake_bolt),
+        mock.patch.object(
+            b_mod._common,
+            "make_model",
+            lambda *_a, **_k: tc._DryRunClassifier(),
+        ),
+    ):
+        for ds in ("animals", "ldfpa"):
+            b_mod._run_dataset_arms(
+                "selection",
+                "pyrregular",
+                ds,
+                ["L6-mean", "L3-mean"],
+                args,
+                {},
+                out,
+                done,
+                manifest,
+                mpath,
+                "r0",
+            )
+    df = pd.read_csv(out)
+    a_rows = df.loc[(df["dataset"] == "animals") & (df["arm"] != "no_series")]
+    assert not a_rows.empty
+    assert (a_rows["status"] == "error").all()
+    assert a_rows["error"].str.contains("simulated OOM").all()
+    l_rows = df.loc[(df["dataset"] == "ldfpa") & (df["arm"] != "no_series")]
+    assert not l_rows.empty
+    assert (l_rows["status"] == "ok").all()
 
 
 def test_t5_stack_final_layer_norm_and_pretrained_parity(
