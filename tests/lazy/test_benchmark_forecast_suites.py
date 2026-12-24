@@ -231,6 +231,78 @@ def test_smoke_resume_keep_last_row_and_summarize(
     assert "forecast_suites summary" in capsys.readouterr().out
 
 
+def test_multi_alone_networks_and_dry_run(
+    suite_mods: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench, _ = suite_mods
+    for bad_args in (
+        ["--dry-run", "--networks", "chronos-bolt-small"],
+        [
+            "--dry-run",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-2",
+            "tirex",
+        ],
+        [
+            "--dry-run",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-2",
+            "unknown-net",
+        ],
+        [
+            "--dry-run",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-2",
+            "chronos-2",
+        ],
+        [
+            "--dry-run",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-t5-tiny",
+        ],
+    ):
+        with pytest.raises(SystemExit):
+            bench.main(bad_args)
+
+    parsed = bench.validate_networks(
+        ("chronos-bolt-small", "chronos-bolt-small", "chronos-2"),
+        allow_missing=False,
+    )
+    arms = bench.resolve_arms(parsed)
+    assert len(arms) == 9
+    assert len(set(arms)) == 9
+    assert arms[-3:] == (
+        "stats+chronos-bolt-small",
+        "pretrained:chronos-bolt-small",
+        "pretrained:chronos-2",
+    )
+
+    bench.main(
+        [
+            "--dry-run",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-bolt-small",
+            "chronos-2",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "Open arms pending" not in out
+    assert "Arms (9):" in out
+    assert (
+        "stats+chronos-bolt-small: 25 verified clean canonical source(s)" in out
+    )
+    assert (
+        "pretrained:chronos-bolt-small: 25 verified clean canonical source(s)"
+        in out
+    )
+    assert "pretrained:chronos-2: 16 verified clean canonical source(s)" in out
+
+
 def _make_planted_frame(
     *,
     combo_gift_ratio: float = 0.95,
@@ -244,6 +316,8 @@ def _make_planted_frame(
     oom_sources: int = 0,
     combo_net: str = "chronos-bolt-small",
     alone_net: str = "chronos-t5-small",
+    extra_alone_nets: tuple[str, ...] = (),
+    extra_alone_ratio: float = 0.94,
 ) -> pd.DataFrame:
     """Builds a 10-clean-source synthetic CSV covering both suites."""
     rows: list[dict[str, Any]] = []
@@ -258,12 +332,14 @@ def _make_planted_frame(
 
     combo_arm = f"stats+{combo_net}"
     alone_arm = f"pretrained:{alone_net}"
+    extra_arms = tuple(f"pretrained:{n}" for n in extra_alone_nets)
     arms = (
         "stats",
         "stats+noise",
         "pretrained:chronos-t5-tiny",
         combo_arm,
         alone_arm,
+        *extra_arms,
     )
     for idx, (suite, raw_src, domain) in enumerate(all_sources):
         canon = "ett" if raw_src == "ett1" else raw_src
@@ -295,7 +371,7 @@ def _make_planted_frame(
                         crps = (
                             icl_ratio if backend == "tabicl" else base_r
                         ) * jitter
-                    else:
+                    elif arm == alone_arm:
                         base_r = (
                             alone_gift_ratio
                             if suite == "gift_eval"
@@ -303,6 +379,12 @@ def _make_planted_frame(
                         )
                         crps = (
                             icl_ratio if backend == "tabicl" else base_r
+                        ) * jitter
+                    else:
+                        crps = (
+                            icl_ratio
+                            if backend == "tabicl"
+                            else extra_alone_ratio
                         ) * jitter
                     status = "oom" if (is_oom and arm == combo_arm) else "ok"
                     rows.append(
@@ -436,6 +518,96 @@ def test_decision_rule_reaches_all_four_branches(suite_mods: Any) -> None:
     assert oom["arms"]["stats+chronos-bolt-small"]["verdict"] == (
         "descriptive_only"
     )
+
+
+def test_combo_vs_alone_and_bonferroni_scaling(suite_mods: Any) -> None:
+    _, s_mod = suite_mods
+
+    # Default frame (combo != alone) leaves combo_vs_alone empty.
+    default_sum = s_mod.summarize_results(_make_planted_frame(), n_boot=200)
+    assert default_sum["combo_vs_alone"] == {}
+    assert default_sum["bonferroni_alpha"] == pytest.approx(0.05 / 3)
+    assert default_sum["arms"]["stats+chronos-bolt-small"]["vs_alone"] is None
+
+    # Planted 3-open-arm frame where stats+bolt is worse than bolt alone.
+    worse = s_mod.summarize_results(
+        _make_planted_frame(
+            combo_gift_ratio=1.02,
+            combo_chronos_ratio=1.02,
+            alone_gift_ratio=0.95,
+            alone_chronos_ratio=0.95,
+            alone_net="chronos-bolt-small",
+            extra_alone_nets=("chronos-2",),
+        ),
+        n_boot=300,
+    )
+    assert len(worse["network_arms"]) == 4
+    assert worse["bonferroni_alpha"] == pytest.approx(0.05 / 4)
+    pair_w = worse["combo_vs_alone"]["chronos-bolt-small"]
+    assert worse["arms"]["stats+chronos-bolt-small"]["vs_alone"] is pair_w
+    assert pair_w["pooled"]["gmr"] == pytest.approx(1.02 / 0.95, rel=1e-6)
+    assert pair_w["pooled"]["ci_low"] > 1.0
+    assert pair_w["suites"]["gift_eval"]["gmr"] == pytest.approx(
+        1.02 / 0.95, rel=1e-6
+    )
+    assert pair_w["suites"]["chronos"]["gmr"] == pytest.approx(
+        1.02 / 0.95, rel=1e-6
+    )
+    assert pair_w["tabicl_pooled"] is not None
+    assert pair_w["tabicl_pooled"]["gmr"] == pytest.approx(1.0, abs=1e-12)
+    text = s_mod.format_summary(worse)
+    assert "Combo vs alone" in text
+    assert "chronos-bolt-small" in text
+
+    # Planted frame where stats+bolt beats bolt alone.
+    better = s_mod.summarize_results(
+        _make_planted_frame(
+            combo_gift_ratio=0.92,
+            combo_chronos_ratio=0.92,
+            alone_gift_ratio=0.98,
+            alone_chronos_ratio=0.98,
+            alone_net="chronos-bolt-small",
+            extra_alone_nets=("chronos-2",),
+        ),
+        n_boot=300,
+    )
+    pair_b = better["combo_vs_alone"]["chronos-bolt-small"]
+    assert pair_b["pooled"]["gmr"] == pytest.approx(0.92 / 0.98, rel=1e-6)
+    assert pair_b["pooled"]["ci_high"] < 1.0
+
+
+def test_smoke_three_open_network_arms(
+    suite_mods: Any, tmp_path: pathlib.Path
+) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("torch")
+    bench, s_mod = suite_mods
+    csv_path = tmp_path / "smoke_3open.csv"
+    bench.main(
+        [
+            "--smoke",
+            "--out",
+            str(csv_path),
+            "--seeds",
+            "0",
+            "--networks",
+            "chronos-bolt-small",
+            "chronos-bolt-small",
+            "chronos-2",
+        ]
+    )
+    df = pd.read_csv(csv_path)
+    assert (df["status"] == "ok").all()
+    assert len(set(df["arm"])) == 9
+    assert {
+        "stats+chronos-bolt-small",
+        "pretrained:chronos-bolt-small",
+        "pretrained:chronos-2",
+    }.issubset(set(df["arm"]))
+    summary = s_mod.summarize_csv(csv_path, n_boot=100)
+    assert len(summary["network_arms"]) == 4
+    assert summary["bonferroni_alpha"] == pytest.approx(0.05 / 4)
+    assert "chronos-bolt-small" in summary["combo_vs_alone"]
 
 
 def test_common_setup_records_full_40_hex_commit(

@@ -8,8 +8,12 @@ term only for the main verdict). Reuses :mod:`lazy._forecasting`,
 :mod:`benchmarks.fev_bench`, and :mod:`benchmarks._common` directly so no
 loader, scorer, or bootstrap helper is duplicated.
 
-The two open network arms are required CLI arguments (``--networks
-COMBO_NET ALONE_NET``) with no default choice until #515 and #953 report.
+The open network arms are required CLI arguments (``--networks COMBO ALONE
+[ALONE ...]``) with no default choice until #515 and #953 report. ``COMBO``
+runs beside unreduced ``stats`` as ``stats+COMBO``; each remaining network
+runs alone as ``pretrained:<net>``. ``COMBO`` may also appear in the ``ALONE``
+list to compare ``stats+<net>`` directly against ``pretrained:<net>``.
+``tirex`` is excluded.
 
 Usage::
 
@@ -17,7 +21,7 @@ Usage::
     python benchmarks/forecast_suites.py --smoke --out /tmp/smoke_914.csv
     python benchmarks/forecast_suites.py --summarize /tmp/smoke_914.csv
     python benchmarks/forecast_suites.py --out forecast_suites.csv \
-        --networks <combo_net> <alone_net> --resume
+        --networks <combo> <alone> [<alone> ...] --resume
 """
 
 from __future__ import annotations
@@ -167,21 +171,21 @@ CATALOG_BY_KEY: dict[str, SuiteTask] = {st.key: st for st in CATALOG}
 
 def validate_networks(
     networks: Sequence[str] | None, *, allow_missing: bool
-) -> tuple[str, str] | None:
-    """Validates the two open network arm names (forbidding ``tirex``)."""
+) -> tuple[str, tuple[str, ...]] | None:
+    """Validates ``COMBO ALONE [ALONE ...]`` network names (no ``tirex``)."""
     if networks is None:
         if allow_missing:
             return None
         raise SystemExit(
-            "--networks COMBO_NET ALONE_NET is required (no default choice "
-            "exists until #515 and #953 report)."
+            "--networks COMBO ALONE [ALONE ...] requires at least 2 network "
+            "names (no default choice)."
         )
-    if len(networks) != 2:
+    if len(networks) < 2:
         raise SystemExit(
-            f"--networks expects exactly 2 names, got {list(networks)}"
+            "--networks expects at least 2 names (COMBO ALONE [ALONE ...]), "
+            f"got {list(networks)}"
         )
-    combo_net, alone_net = networks[0], networks[1]
-    for net in (combo_net, alone_net):
+    for net in networks:
         if net in FORBIDDEN_NETWORKS:
             raise SystemExit(
                 f"network {net!r} is excluded from the #914 protocol"
@@ -190,19 +194,36 @@ def validate_networks(
             raise SystemExit(
                 f"unknown time network {net!r}; choose from {KNOWN_NETWORKS}"
             )
-    return combo_net, alone_net
+    combo_net = networks[0]
+    alone_nets = tuple(networks[1:])
+    if len(set(alone_nets)) != len(alone_nets):
+        raise SystemExit(
+            "--networks contains duplicate alone network(s): "
+            f"{list(alone_nets)}"
+        )
+    for net in alone_nets:
+        if f"pretrained:{net}" in FIXED_ARMS:
+            raise SystemExit(
+                f"alone network {net!r} is already included in fixed "
+                f"baseline arms as 'pretrained:{net}'"
+            )
+    return combo_net, alone_nets
 
 
 def resolve_arms(
-    networks: tuple[str, str] | None, *, smoke: bool = False
+    networks: tuple[str, tuple[str, ...]] | None, *, smoke: bool = False
 ) -> tuple[str, ...]:
-    """Combines the 6 fixed baseline arms with the 2 open network arms."""
+    """Combines fixed baseline arms with ``stats+COMBO`` and alone arms."""
     if networks is None:
         if smoke:
             return (*FIXED_ARMS, "stats+smoke-combo", "pretrained:smoke-alone")
         return FIXED_ARMS
-    combo_net, alone_net = networks
-    return (*FIXED_ARMS, f"stats+{combo_net}", f"pretrained:{alone_net}")
+    combo_net, alone_nets = networks
+    return (
+        *FIXED_ARMS,
+        f"stats+{combo_net}",
+        *(f"pretrained:{net}" for net in alone_nets),
+    )
 
 
 def _filter_tasks(
@@ -453,7 +474,7 @@ def format_dry_run(
         for a in arms
     ):
         lines.append(
-            "Open arms pending #515/#953: pass --networks COMBO_NET ALONE_NET "
+            "Open arms pending: pass --networks COMBO ALONE [ALONE ...] "
             "before executing a real run."
         )
     return "\n".join(lines)
@@ -1091,12 +1112,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--summarize", type=pathlib.Path, default=None)
     p.add_argument(
         "--networks",
-        nargs=2,
-        metavar=("COMBO_NET", "ALONE_NET"),
+        nargs="+",
+        metavar="NET",
         default=None,
         help=(
-            "Two open network arms from #953 and #515 (no default choice). "
-            "Excludes 'tirex'."
+            "Open network arms: COMBO ALONE [ALONE ...] (first runs as "
+            "stats+COMBO, remaining run alone as pretrained:<net>; at "
+            "least 2 names, no default choice; excludes 'tirex')."
         ),
     )
     p.add_argument(
