@@ -1442,3 +1442,309 @@ def _version(name: str) -> str:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return "absent"
+
+
+_OOM_SUBSTRINGS: tuple[str, ...] = (
+    "out of memory",
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+    "cannot allocate memory",
+    "unable to allocate",
+    "memoryerror",
+    "outofmemoryerror",
+    "cuda_error_out_of_memory",
+)
+
+
+def encode_text_columns(
+    X_train: pd.DataFrame, *others: pd.DataFrame
+) -> tuple[pd.DataFrame, ...]:
+    """Converts string/object and datetime columns using ``X_train`` only.
+
+    Datetime columns (and string columns whose non-null training values all
+    contain a date separator and parse cleanly with ``pd.to_datetime``) become
+    float64 days since the Unix epoch in UTC. Other string or object columns
+    become pandas categoricals whose levels come strictly from ``X_train``;
+    unseen labels in ``others`` map to ``NaN``.
+
+    Args:
+        X_train: Training feature table used to infer column types and levels.
+        *others: Additional feature tables (such as validation and test).
+
+    Returns:
+        Tuple ``(train_out, *others_out)`` with copies of every input table.
+    """
+    frames = [days(X_train), *(days(frame) for frame in others)]
+    train_out = frames[0]
+    epoch_utc = pd.Timestamp(0, tz="UTC")
+    for col in train_out.columns:
+        dtype = train_out[col].dtype
+        if (
+            isinstance(dtype, pd.CategoricalDtype)
+            or pd.api.types.is_numeric_dtype(dtype)
+            or pd.api.types.is_bool_dtype(dtype)
+            or pd.api.types.is_datetime64_any_dtype(dtype)
+        ):
+            continue
+        if not (
+            pd.api.types.is_string_dtype(dtype)
+            or pd.api.types.is_object_dtype(dtype)
+        ):
+            continue
+        raw_train = train_out[col].tolist()
+        non_null = [v for v in raw_train if not pd.isna(v)]
+        is_date = False
+        if non_null:
+            non_null_str = [str(v) for v in non_null]
+            has_sep = all(
+                any(sep in text for sep in ("-", "/", ":"))
+                for text in non_null_str
+            )
+            if has_sep:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed_train = pd.to_datetime(
+                        pd.Series(non_null_str),
+                        errors="coerce",
+                        format="mixed",
+                        utc=True,
+                    )
+                is_date = bool(parsed_train.notna().all())
+        if is_date:
+            for frame in frames:
+                if col not in frame.columns:
+                    continue
+                vals = [
+                    None if pd.isna(v) else str(v) for v in frame[col].tolist()
+                ]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed = pd.to_datetime(
+                        pd.Series(vals, index=frame.index),
+                        errors="coerce",
+                        format="mixed",
+                        utc=True,
+                    )
+                frame[col] = (
+                    (parsed - epoch_utc).dt.total_seconds() / 86400.0
+                ).astype(np.float64)
+        else:
+            categories = sorted({str(v) for v in non_null})
+            category_set = set(categories)
+            cat_dtype = pd.CategoricalDtype(categories=categories)
+            for frame in frames:
+                if col not in frame.columns:
+                    continue
+                vals = [
+                    None if pd.isna(v) or str(v) not in category_set else str(v)
+                    for v in frame[col].tolist()
+                ]
+                frame[col] = pd.Categorical(vals, dtype=cat_dtype)
+    return tuple(frames)
+
+
+def is_oom_error(error: BaseException | str) -> bool:
+    """Returns whether an exception (or message) indicates memory exhaustion.
+
+    Args:
+        error: Exception instance (chained causes and contexts are inspected)
+            or an error message string.
+
+    Returns:
+        ``True`` if CPU or GPU out-of-memory indicators are present.
+    """
+    if isinstance(error, str):
+        text = error.lower()
+        return any(token in text for token in _OOM_SUBSTRINGS)
+    seen: set[int] = set()
+    stack: list[BaseException] = [error]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if (
+            isinstance(cur, MemoryError)
+            or type(cur).__name__ == "OutOfMemoryError"
+        ):
+            return True
+        text = str(cur).lower()
+        if any(token in text for token in _OOM_SUBSTRINGS):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
+
+
+def keep_last_rows(
+    df: pd.DataFrame,
+    key_cols: Sequence[str],
+    *,
+    round_cols: Mapping[str, int] | None = None,
+) -> pd.DataFrame:
+    """Keeps only the last row for each unique key combination.
+
+    Args:
+        df: Results table that may contain retried rows from ``--resume``.
+        key_cols: Column names defining a unique slot.
+        round_cols: Optional mapping from numeric key column name to decimal
+            places used when matching floating-point keys.
+
+    Returns:
+        Deduplicated copy with a reset integer index.
+    """
+    if df.empty:
+        return df.copy()
+    rounds = round_cols or {}
+    if not rounds:
+        return df.drop_duplicates(
+            subset=list(key_cols), keep="last"
+        ).reset_index(drop=True)
+    out = df.copy()
+    temp_cols: list[str] = []
+    subset: list[str] = []
+    for col in key_cols:
+        if col in rounds:
+            tmp = f"__key_round_{col}"
+            out[tmp] = pd.to_numeric(out[col], errors="coerce").round(
+                rounds[col]
+            )
+            temp_cols.append(tmp)
+            subset.append(tmp)
+        else:
+            subset.append(col)
+    dedup = out.drop_duplicates(subset=subset, keep="last")
+    return dedup.drop(columns=temp_cols).reset_index(drop=True)
+
+
+def _norm_key_val(col: str, val: Any, round_cols: Mapping[str, int]) -> Any:
+    if col in round_cols:
+        return round(float(val), round_cols[col])
+    if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return float(val)
+    return str(val)
+
+
+def classify_slots(
+    df: pd.DataFrame,
+    *,
+    key_cols: Sequence[str],
+    expected_slots: set[tuple[Any, ...]],
+    oom_group_cols: Sequence[str],
+    round_cols: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Partitions expected study slots into ok, non-OOM failed, missing, OOM.
+
+    Deduplicates ``df`` by keeping the last row per slot so retries supersede
+    earlier failures. Any slot group containing an OOM row is excluded across
+    every slot in that group and returned explicitly in
+    ``excluded_oom_cases``.
+
+    Args:
+        df: Results table.
+        key_cols: Column names matching the order of tuples in
+            ``expected_slots``.
+        expected_slots: Complete set of expected slot tuples.
+        oom_group_cols: Subset of ``key_cols`` defining the paired group to
+            exclude when any member of that group hits OOM.
+        round_cols: Optional decimal rounding for floating-point key columns.
+
+    Returns:
+        Summary dict with ``ok_df``, ``failed_df``, ``missing_slots``,
+        ``excluded_oom_slots``, ``excluded_oom_cases``, slot counts, and
+        ``complete``.
+    """
+    rounds = round_cols or {}
+    keys = list(key_cols)
+    norm_expected: set[tuple[Any, ...]] = set()
+    for slot in expected_slots:
+        norm_slot = tuple(
+            _norm_key_val(col, val, rounds)
+            for col, val in zip(keys, slot, strict=True)
+        )
+        norm_expected.add(norm_slot)
+
+    dedup = keep_last_rows(df, keys, round_cols=rounds)
+    row_keys: list[tuple[Any, ...]] = []
+    statuses: list[str] = []
+    errors: list[str] = []
+    if not dedup.empty:
+        col_lists = [dedup[col].tolist() for col in keys]
+        raw_statuses = (
+            dedup["status"].tolist()
+            if "status" in dedup.columns
+            else ["ok"] * len(dedup)
+        )
+        raw_errors = (
+            dedup["error"].tolist()
+            if "error" in dedup.columns
+            else [""] * len(dedup)
+        )
+        for row_idx, raw_vals in enumerate(zip(*col_lists, strict=True)):
+            row_key = tuple(
+                _norm_key_val(col, val, rounds)
+                for col, val in zip(keys, raw_vals, strict=True)
+            )
+            row_keys.append(row_key)
+            statuses.append(str(raw_statuses[row_idx]))
+            err_raw = raw_errors[row_idx]
+            errors.append("" if pd.isna(err_raw) else str(err_raw))
+
+    group_indices = [keys.index(col) for col in oom_group_cols]
+    oom_groups: set[tuple[Any, ...]] = set()
+    for row_key, status, err_text in zip(
+        row_keys, statuses, errors, strict=True
+    ):
+        if row_key not in norm_expected:
+            continue
+        if status == "oom" or (status != "ok" and is_oom_error(err_text)):
+            oom_groups.add(tuple(row_key[j] for j in group_indices))
+
+    excluded_oom_slots: set[tuple[Any, ...]] = set()
+    for slot in norm_expected:
+        if tuple(slot[j] for j in group_indices) in oom_groups:
+            excluded_oom_slots.add(slot)
+    active_expected = norm_expected - excluded_oom_slots
+
+    ok_indices: list[int] = []
+    failed_indices: list[int] = []
+    present_ok: set[tuple[Any, ...]] = set()
+    present_failed: set[tuple[Any, ...]] = set()
+    for row_idx, (row_key, status) in enumerate(
+        zip(row_keys, statuses, strict=True)
+    ):
+        if row_key not in active_expected:
+            continue
+        if status == "ok":
+            ok_indices.append(row_idx)
+            present_ok.add(row_key)
+        else:
+            failed_indices.append(row_idx)
+            present_failed.add(row_key)
+
+    ok_df = dedup.iloc[ok_indices].reset_index(drop=True)
+    failed_df = dedup.iloc[failed_indices].reset_index(drop=True)
+    missing_slots = active_expected - present_ok - present_failed
+    excluded_oom_cases = [
+        dict(zip(oom_group_cols, grp, strict=True))
+        for grp in sorted(oom_groups)
+    ]
+    return {
+        "ok_df": ok_df,
+        "failed_df": failed_df,
+        "missing_slots": missing_slots,
+        "excluded_oom_slots": excluded_oom_slots,
+        "excluded_oom_cases": excluded_oom_cases,
+        "n_expected": len(norm_expected),
+        "n_active_expected": len(active_expected),
+        "n_ok": len(present_ok),
+        "n_missing": len(missing_slots),
+        "n_failed": len(failed_df),
+        "n_oom_excluded_slots": len(excluded_oom_slots),
+        "n_oom_excluded_cases": len(excluded_oom_cases),
+        "complete": not missing_slots and failed_df.empty,
+    }
