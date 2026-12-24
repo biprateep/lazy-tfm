@@ -160,7 +160,11 @@ on, so the memory is returned only once those models are deleted too. Setting
 `lazy.set_model_cache(False)`, turns the sharing off, and every fit then loads
 its own network. Fits and predictions in threads can share a network: a
 network that keeps the context of its last call is locked while it answers,
-so threads on it take turns.
+so threads on it take turns. When a program uses threads, run `import lazy`
+once in the main thread before any worker thread starts. Importing different
+`lazy` submodules for the first time from two threads at once can otherwise
+raise an `AttributeError` on a partly loaded module, because `lazy` loads its
+submodules together on first import.
 
 ## Parallel jobs
 
