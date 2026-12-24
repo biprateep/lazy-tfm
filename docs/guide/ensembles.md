@@ -225,6 +225,15 @@ the reducer's own `choosing`/`deciding` pools. After fitting,
 (encoding `math.inf` shrinkage as `"inf"`); fixed and equal weights omit that
 key.
 
+When nesting an ensemble with learned weights inside scikit-learn searches such
+as `GridSearchCV` or `cross_validate`, keep three caveats in mind: a one-shot
+generator passed to `validation=` cannot be cloned or refitted across search
+splits; forwarding `groups` into internal ensemble or `Tabularizer` splits
+requires `sklearn.set_config(enable_metadata_routing=True)`; and explicit
+positional holdout indices or fold pairs in `validation=` index each inner
+search fold positionally rather than the outer dataset (pass an integer fold
+count or a CV splitter instead).
+
 ## Results on DC1
 
 Runs on the DC1 photometric redshift benchmark show that pooling different

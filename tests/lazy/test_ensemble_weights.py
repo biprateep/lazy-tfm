@@ -2363,9 +2363,10 @@ def test_weight_provenance_regression_losses_match_evaluate_oracle(
             [m._default_grid() for m in ens.estimators_],
             ens.pool_bins,
         )
-        if expected_obj == "nll"
+        if pooling == "geometric"
         else None
     )
+    eval_grid = opt_grid if expected_obj == "nll" else None
     names = list(ens.named_estimators_)
     fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
     all_va = np.concatenate([va for _, va in wp.folds])
@@ -2377,19 +2378,29 @@ def test_weight_provenance_regression_losses_match_evaluate_oracle(
         for fi, ((_, va), dist) in enumerate(
             zip(wp.folds, fold_dists, strict=True)
         ):
+            scored = (
+                ensemble._pool([dist], np.array([1.0]), "geometric", opt_grid)
+                if pooling == "geometric"
+                else dist
+            )
             oracle_f = float(
                 metrics_lib.evaluate(
-                    y[va], dist, metrics=expected_obj, y_grid=opt_grid
+                    y[va], scored, metrics=expected_obj, y_grid=eval_grid
                 ).iloc[0][expected_obj]
             )
             assert abs(wp.fold_member_losses[fi][name] - oracle_f) <= 1e-12
         oof_dist = distributions.concatenate(fold_dists)[order]
+        scored_all = (
+            ensemble._pool([oof_dist], np.array([1.0]), "geometric", opt_grid)
+            if pooling == "geometric"
+            else oof_dist
+        )
         oracle_all = float(
             metrics_lib.evaluate(
                 y[all_va[order]],
-                oof_dist,
+                scored_all,
                 metrics=expected_obj,
-                y_grid=opt_grid,
+                y_grid=eval_grid,
             ).iloc[0][expected_obj]
         )
         assert abs(wp.member_losses[name] - oracle_all) <= 1e-12
@@ -3308,3 +3319,216 @@ def test_quantile_pool_convergence_polish_seeds():
         w_ref = _pool_weights._project_simplex(ref.x)
         np.testing.assert_allclose(res.weights, w_ref, atol=1e-4)
         assert pen_obj(res.weights) <= pen_obj(w_ref) + 1e-11
+
+
+# -- Issue #994 regression tests (F4, F5, F9, F11) ---------------------------
+
+
+class _FixedQuantile(base.BaseDensityRegressor):
+    """Fake estimator returning bounded QuantileDistributions."""
+
+    def __init__(
+        self,
+        levels: tuple[float, ...] = (0.0, 0.5, 1.0),
+        offsets: tuple[float, ...] = (-0.2, 0.0, 0.2),
+    ):
+        self.levels = levels
+        self.offsets = offsets
+
+    def _fit(self, X, y):
+        del X, y
+        self.native_grid_ = grid_lib.Grid.linear(
+            -6.0, 6.0, 120, normalization="histogram"
+        )
+
+    def _predict_distribution(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        centers = frame.iloc[:, 0].to_numpy(dtype=float)
+        levels = np.asarray(self.levels, dtype=np.float64)
+        locs = centers[:, None] + np.asarray(self.offsets, dtype=np.float64)
+        return distributions.QuantileDistribution(levels, locs)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
+@pytest.mark.parametrize(
+    ("pooling", "m0", "m1", "y_spike"),
+    [
+        # geometric/nll: peaked m0 beats uniform m1 despite one zero-tail row
+        # where raw metrics.evaluate clips at NLL_DENSITY_FLOOR instead of
+        # LOG_FLOOR / (y_max - y_min).
+        (
+            "geometric",
+            _FixedQuantile(
+                levels=(0.0, 0.1, 0.9, 1.0),
+                offsets=(-1.0, -0.05, 0.05, 1.0),
+            ),
+            _FixedQuantile(
+                levels=(0.0, 0.5, 1.0),
+                offsets=(-1.0, 0.0, 1.0),
+            ),
+            1.5,
+        ),
+        # quantile/crps: slightly high m0 with tails beyond pool_grid beats m1
+        # clipped entirely to pool_grid.y_max, so weights_ == [1.0, 0.0].
+        (
+            "quantile",
+            _FixedQuantile(
+                levels=(0.0, 0.02, 0.5, 0.98, 1.0),
+                offsets=(-5.5, 0.01, 0.1, 0.2, 5.5),
+            ),
+            _FixedQuantile(
+                levels=(0.0, 0.5, 1.0),
+                offsets=(6.0, 10.0, 14.0),
+            ),
+            0.0,
+        ),
+    ],
+)
+def test_member_losses_match_optimizer_vertex_evaluator(
+    pooling, m0, m1, y_spike
+):
+    n = 12
+    x = np.linspace(-0.3, 0.3, n)
+    X = pd.DataFrame({"x": x})
+    y = x.copy()
+    if y_spike:
+        y[0] = x[0] + y_spike
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+    ).fit(X, y)
+    wp = ens.weight_provenance_
+    names = list(ens.named_estimators_)
+    winner = names[0]
+    assert ens.weights_[0] == 1.0
+    assert wp.learned_loss is not None
+    assert math.isclose(
+        wp.learned_loss, wp.member_losses[winner], rel_tol=1e-12, abs_tol=1e-12
+    )
+
+    fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
+    for name in names:
+        wmean = float(
+            np.average(
+                [fl[name] for fl in wp.fold_member_losses], weights=fold_sizes
+            )
+        )
+        assert math.isclose(
+            wmean, wp.member_losses[name], rel_tol=1e-12, abs_tol=1e-12
+        )
+
+    opt_grid = ensemble._pool_grid(
+        ens.y_range_,
+        [m._default_grid() for m in ens.estimators_],
+        ens.pool_bins,
+    )
+    eval_grid = opt_grid if wp.objective == "nll" else None
+    raw_winner = float(
+        metrics_lib.evaluate(
+            y,
+            ens.estimators_[0].predict_distribution(X),
+            metrics=wp.objective,
+            y_grid=eval_grid,
+        ).iloc[0][wp.objective]
+    )
+    assert abs(wp.member_losses[winner] - raw_winner) > 1e-3
+
+
+def test_constant_target_skips_auto_weight_learning(monkeypatch):
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", log)
+    X = pd.DataFrame({"x": np.linspace(-1.0, 1.0, 8)})
+    y_const = np.full(len(X), 3.0)
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _CountingGaussian(offset=0.0, tag="m0"),
+            _CountingGaussian(offset=1.0, tag="m1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        weight_objective="nll",
+        validation=3,
+    ).fit(X, y_const)
+    wp = ens.weight_provenance_
+    assert ens.constant_target_ == 3.0
+    np.testing.assert_array_equal(ens.weights_, [0.5, 0.5])
+    assert wp.skipped == "constant_target"
+    assert wp.member_fits == 2
+    assert wp.refits == 0
+    assert wp.n_rows == 0
+    assert wp.split is None
+    assert wp.folds == ()
+    assert len(log["m0"]) == 1 and len(log["m1"]) == 1
+    meta = ens.provenance_["weight_learning"]
+    assert meta["skipped"] == "constant_target"
+    assert meta["member_fits"] == 2
+    assert meta["refits"] == 0
+    assert "split" not in meta
+
+
+def test_single_member_auto_weights_skips_splits_on_single_row(monkeypatch):
+    # Regression on n=1 with validation=5.
+    reg_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", reg_log)
+    X_one = pd.DataFrame({"x": [0.5]})
+    y_reg = np.array([1.25])
+    ens_reg = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(tag="only_reg")],
+        pooling="linear",
+        weights="auto",
+        validation=5,
+    ).fit(X_one, y_reg)
+    wp_reg = ens_reg.weight_provenance_
+    assert len(reg_log["only_reg"]) == 1
+    np.testing.assert_array_equal(ens_reg.weights_, [1.0])
+    assert wp_reg.skipped == "single_member"
+    assert wp_reg.member_fits == 1
+    assert wp_reg.refits == 0
+    assert wp_reg.n_rows == 0
+    assert wp_reg.split is None
+    assert wp_reg.folds == ()
+    assert "split" not in ens_reg.provenance_["weight_learning"]
+
+    # Classification on n=1 with validation=5.
+    cls_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", cls_log)
+    X_cls = pd.DataFrame({"k": [0]})
+    y_cls = np.array(["only"])
+    ens_cls = ensemble.LazyEnsembleModel(
+        [_CountingClassifier({0: np.array([1.0])}, ["only"], tag="only_cls")],
+        pooling="linear",
+        weights="auto",
+        validation=5,
+        task="classification",
+    ).fit(X_cls, y_cls)
+    wp_cls = ens_cls.weight_provenance_
+    assert len(cls_log["only_cls"]) == 1
+    np.testing.assert_array_equal(ens_cls.weights_, [1.0])
+    assert wp_cls.skipped == "single_member"
+    assert wp_cls.member_fits == 1
+    assert wp_cls.refits == 0
+    assert wp_cls.n_rows == 0
+    assert wp_cls.split is None
+    assert wp_cls.folds == ()
+    assert "split" not in ens_cls.provenance_["weight_learning"]
+
+
+def test_single_class_int_provenance_is_json_serializable():
+    X = pd.DataFrame({"k": np.arange(4)})
+    y = np.array([7, 7, 7, 7], dtype=np.int64)
+    probas = {i: np.array([1.0]) for i in range(4)}
+    ens = ensemble.LazyEnsembleModel(
+        [_FixedClassifier(probas, [7]), _FixedClassifier(probas, [7])],
+        task="classification",
+    ).fit(X, y)
+    assert type(ens.provenance_["constant_class"]) is int
+    assert ens.provenance_["constant_class"] == 7
+    dumped = json.loads(json.dumps(ens.provenance_, allow_nan=False))
+    assert dumped["constant_class"] == 7
