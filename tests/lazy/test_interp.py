@@ -4472,3 +4472,31 @@ def test_explain_resolves_y_grid_native_against_fitted_estimator():
         interp.explain_context(
             unfitted, X_te, y_te, X_tr, y_tr, method="loo", y_grid="native"
         )
+
+
+def test_exact_true_loco_and_buildup_with_empty_tabularizer_columns():
+    rng = np.random.default_rng(0)
+    X_ctx = pd.DataFrame({"a": rng.normal(size=20), "b": rng.normal(size=20)})
+    y_ctx = X_ctx["a"].to_numpy() + rng.normal(0.0, 0.1, size=20)
+    X_q = X_ctx.iloc[:4]
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_ctx, y_ctx)
+
+    for metric in ("mean", lambda d: d.mean()):
+        exp = interp.explain(
+            pipe,
+            X_q,
+            None,
+            X_ctx,
+            y_ctx,
+            metric=metric,
+            method="loco",
+            exact=True,
+        )
+        assert exp.values.shape == (1, 4, 2)
+        built = interp.buildup(
+            pipe, X_q, None, X_ctx, y_ctx, row=0, metric=metric, exact=True
+        )
+        assert built.densities.shape[0] == 3

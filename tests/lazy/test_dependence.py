@@ -15,14 +15,17 @@ import pandas as pd
 from PIL import Image
 import pytest
 from scipy import stats
+from sklearn import base as sklearn_base
 import standins
 
+from lazy import _dependence
 from lazy import _warnings
 from lazy import distributions
 from lazy import encoders
 from lazy import interp
 from lazy import pipeline as pipeline_lib
 from lazy import plotting
+from lazy.models import ensemble as ensemble_lib
 
 
 class _AdditiveNormalModel:
@@ -848,3 +851,134 @@ def test_standalone_numeric_regression_layout():
         _assert_standalone_layout(drawn)
     finally:
         plt.close(drawn.figure)
+
+
+def test_ensemble_of_pipelines_rejects_item_column():
+    rng = np.random.default_rng(7)
+    X = pd.DataFrame(
+        {
+            "note": [
+                "red car fast" if i % 2 == 0 else "blue boat slow"
+                for i in range(20)
+            ],
+            "num": rng.normal(size=20),
+        }
+    )
+    y = 1.5 * X["num"].to_numpy()
+    model = ensemble_lib.LazyEnsembleModel(
+        [
+            pipeline_lib.LazyPipeline(
+                [
+                    ("tab", encoders.Tabularizer({"note": "text_statistics"})),
+                    (
+                        "m",
+                        standins.HistogramStandIn(
+                            n_estimators=1, progress=False, random_state=seed
+                        ),
+                    ),
+                ]
+            )
+            for seed in (1, 2)
+        ],
+        pooling="linear",
+    ).fit(X[:12], y[:12])
+    with pytest.raises(ValueError, match="holds items"):
+        interp.dependence(model, X[12:], "note")
+    dep_num = interp.dependence(model, X[12:], "num", n_grid=4)
+    assert dep_num.grid.shape == (4,)
+
+
+def test_categorical_grid_with_pd_na_raises_value_error():
+    X = pd.DataFrame({"c": pd.Categorical(["a", "b"], categories=["a", "b"])})
+    with pytest.raises(ValueError, match="declared categories"):
+        interp.dependence(_AdditiveNormalModel(), X, "c", grid=[pd.NA])
+
+
+def test_int_zero_column_allowed_when_tabularizer_encodes_str_zero():
+    class _FittedModel(sklearn_base.BaseEstimator, _AdditiveNormalModel):
+        fitted_ = True
+
+        def fit(self, X, y=None):
+            del X, y
+            self.fitted_ = True
+            return self
+
+    tab = encoders.Tabularizer({"0": "image_pixels"})
+    tab.encoders_ = {"0": object()}
+    tab.transform = lambda df: df[[0, 1]]
+    pipe = pipeline_lib.LazyPipeline(
+        [("tab", tab), ("m", _FittedModel().fit(None))]
+    )
+    X = pd.DataFrame(
+        {
+            0: [1.0, 2.0, 3.0],
+            1: [0.0, 0.5, 1.0],
+            "0": ["a.png", "b.png", "c.png"],
+        }
+    )
+    dep = interp.dependence(pipe, X, 0, n_grid=2)
+    assert dep.grid.shape == (2,)
+    with pytest.raises(ValueError, match="holds items"):
+        interp.dependence(pipe, X, "0")
+
+
+def test_many_class_unordered_ice_jitter_does_not_overlap_neighbors():
+    n_cls = 10
+    classes = np.array([f"c{i}" for i in range(n_cls)])
+
+    class _ManyCls:
+        classes_ = classes
+
+        def predict_distribution(self, X):
+            probs = np.full((len(X), n_cls), 1.0 / n_cls)
+            return distributions.CategoricalDistribution(probs, classes)
+
+    X = pd.DataFrame({"grp": pd.Categorical(["a", "b", "c", "a", "b", "c"])})
+    dep = interp.dependence(_ManyCls(), X, "grp")
+    drawn = dep.plot(ice=True)
+    try:
+        xs = [
+            np.asarray(line.get_xdata(), dtype=np.float64)
+            for line in drawn.ax.lines
+            if line.get_marker() == "."
+        ]
+        assert xs
+        # For 10 classes span=0.32 -> spacing=0.03556 -> max |jitter| <= 0.0125.
+        span = 0.32
+        spacing = span / (n_cls - 1)
+        class_centers = np.linspace(-span / 2.0, span / 2.0, n_cls)
+        all_offsets = np.concatenate(xs)
+        # Every ICE point around category 0 sits strictly closer to its class
+        # center than half the spacing to an adjacent class.
+        near_cat0 = all_offsets[np.abs(all_offsets) < 0.4]
+        assert near_cat0.size > 0
+        min_dists = np.min(
+            np.abs(near_cat0[:, None] - class_centers[None, :]), axis=1
+        )
+        assert float(np.max(min_dists)) < 0.5 * spacing
+    finally:
+        plt.close(drawn.figure)
+
+
+def test_long_feature_name_wraps_without_clipping():
+    name = "very_long_astrophysical_feature_name_with_units_in_parsecs"
+    X = pd.DataFrame({name: np.linspace(0.0, 1.0, 8), "x1": np.zeros(8)})
+    dep = interp.dependence(_AdditiveNormalModel(), X, name, n_grid=4)
+    drawn = dep.plot()
+    try:
+        drawn.figure.canvas.draw()
+        renderer = drawn.figure.canvas.get_renderer()
+        fig_box = drawn.figure.get_window_extent(renderer=renderer)
+        xl_box = drawn.ax.xaxis.label.get_window_extent(renderer=renderer)
+        st_box = drawn.figure._suptitle.get_window_extent(renderer=renderer)
+        for label, box in (("xlabel", xl_box), ("suptitle", st_box)):
+            assert box.x0 >= fig_box.x0 - 1.0, f"{label} clipped left: {box}"
+            assert box.x1 <= fig_box.x1 + 1.0, f"{label} clipped right: {box}"
+    finally:
+        plt.close(drawn.figure)
+
+
+def test_dependence_does_not_flag_removed_item_names():
+    assert not hasattr(_dependence, "_ITEM_NAMES")
+    Spectrum = type("Spectrum", (), {"__module__": "lazy.fake_mod"})
+    assert not _dependence._is_item(Spectrum())

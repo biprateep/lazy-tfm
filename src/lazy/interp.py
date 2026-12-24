@@ -510,8 +510,10 @@ def _eval_callable_target(
     expected = len(distribution)
     raw = fn(distribution)
     try:
+        if isinstance(raw, np.ma.MaskedArray):
+            raise TypeError("MaskedArray")
         arr = np.asarray(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RuntimeError) as exc:
         raise ValueError(
             f"callable target {name!r} must return a 1-D real numeric float64 "
             f"array of shape ({expected},), got {type(raw).__name__}"
@@ -526,7 +528,7 @@ def _eval_callable_target(
             f"callable target {name!r} must return a 1-D real numeric float64 "
             f"array of shape ({expected},), got shape {arr.shape}"
         )
-    return np.asarray(arr, dtype=np.float64)
+    return np.array(arr, dtype=np.float64, copy=True)
 
 
 def _check_class_metric_syntax(
@@ -2420,6 +2422,7 @@ def _checked_run(
     n_steps: int | None = None,
     baseline: npt.ArrayLike | None = None,
     targets: Mapping[str, _TargetCallable] | None = None,
+    need_grid: bool = False,
 ) -> _Run:
     """Checks the baseline, targets and context, and resolves metrics and grid.
 
@@ -2439,6 +2442,8 @@ def _checked_run(
         baseline: ``baseline`` as given, ``None`` but for a gradient
             method.
         targets: Optional mapping from metric name to callable target.
+        need_grid: Whether the caller always requires a density grid even for
+            callable targets (``True`` for :func:`buildup`).
 
     Returns:
         The checked arguments of the run.
@@ -2483,8 +2488,9 @@ def _checked_run(
         checked_y = (
             None if y is None else _inputs.check_target(y, len(prepared.X))
         )
-        needs_grid = not targets and any(
-            m.directed or m.name == "entropy" for m in attributed
+        needs_grid = need_grid or (
+            not targets
+            and any(m.directed or m.name == "entropy" for m in attributed)
         )
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
@@ -2502,9 +2508,15 @@ def _checked_run(
                 prepared.X,
                 x_is_df=prepared.named,
             )
-            grid = _grid(y_grid, model, checked_y, context[1])
+            grid = (
+                _grid(y_grid, model, checked_y, context[1])
+                if (needs_grid or y_grid is not None)
+                else None
+            )
             entropy_grid = (
-                grid
+                None
+                if grid is None
+                else grid
                 if (
                     y_grid is not None
                     or checked_y is None
@@ -3289,6 +3301,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         prepared.y_context,
         y_grid,
         classifies=classifies,
+        need_grid=True,
         targets=callable_targets,
     )
     targets_map = run.targets

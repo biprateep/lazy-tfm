@@ -670,3 +670,101 @@ def test_invalid_metric_mapping_is_rejected(reg_data, mapping, error_type):
     ):
         with pytest.raises(error_type):
             call()
+
+
+def test_callable_target_copies_reused_float64_buffer(reg_data):
+    X_ctx, y_ctx, X, _ = reg_data
+    X_q = X.iloc[:4]
+    model = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_ctx, y_ctx
+    )
+    buf = np.empty(len(X_q), dtype=np.float64)
+
+    def f_mean(d):
+        buf[:] = d.mean()
+        return buf
+
+    def f_std(d):
+        buf[:] = d.std()
+        return buf
+
+    aliased = interp.explain(
+        model,
+        X_q,
+        None,
+        metric={"m": f_mean, "s": f_std},
+        method="permutation",
+        n_repeats=1,
+        random_state=0,
+    )
+    separate = interp.explain(
+        model,
+        X_q,
+        None,
+        metric={"m": lambda d: d.mean().copy(), "s": lambda d: d.std().copy()},
+        method="permutation",
+        n_repeats=1,
+        random_state=0,
+    )
+    np.testing.assert_allclose(
+        aliased.full_values[0], separate.full_values[0], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        aliased.full_values[1], separate.full_values[1], atol=1e-12
+    )
+    assert not np.allclose(aliased.full_values[0], aliased.full_values[1])
+
+
+def test_callable_target_rejects_masked_array_and_grad_tensor(reg_data):
+    torch = pytest.importorskip("torch")
+    X_ctx, y_ctx, X, _ = reg_data
+    X_q = X.iloc[:4]
+    model = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_ctx, y_ctx
+    )
+    ma = np.ma.masked_array(
+        [1e9, 1.0, 2.0, 3.0], mask=[True, False, False, False]
+    )
+    for name, fn in (
+        ("ma", lambda d: ma),
+        ("t", lambda d: torch.tensor(d.mean(), requires_grad=True)),
+    ):
+        with pytest.raises(ValueError, match=rf"{name!r}.*float64.*\(4,\)"):
+            interp.explain(
+                model,
+                X_q,
+                None,
+                metric={name: fn},
+                method="permutation",
+                n_repeats=1,
+            )
+
+
+def test_callable_target_loco_skips_grid_with_extreme_context_targets():
+    rng = np.random.default_rng(0)
+    X_ctx = pd.DataFrame({"a": rng.normal(size=20), "b": rng.normal(size=20)})
+    y_extreme = np.where(np.arange(20) == 0, -1e308, 1e308)
+
+    class _NoGrid(sklearn_base.BaseEstimator):
+        def fit(self, X, y):
+            del X, y
+            self.fitted_ = True
+            return self
+
+        def predict_distribution(self, X):
+            return distributions.QuantileDistribution(
+                np.array([0.16, 0.5, 0.84]),
+                np.tile([-1.0, 0.0, 1.0], (len(X), 1)),
+            )
+
+    model = _NoGrid().fit(X_ctx, np.zeros(20))
+    exp = interp.explain(
+        model,
+        X_ctx.iloc[:3],
+        None,
+        X_ctx,
+        y_extreme,
+        metric=lambda d: d.mean(),
+        method="loco",
+    )
+    assert exp.values.shape == (1, 3, 2)
