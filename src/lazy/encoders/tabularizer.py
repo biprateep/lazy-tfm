@@ -3572,6 +3572,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         floor = None
         try:
+            from lazy.models import lazy_model  # noqa: PLC0415 - avoids cycle.
+            from lazy.models import (  # noqa: PLC0415 - avoids cycle.
+                registry as model_registry,
+            )
+
+            target = (
+                model_registry.ESTIMATORS.get(estimator.model)
+                if isinstance(estimator, lazy_model.LazyModel)
+                else estimator
+            )
+            if target is not None and not hasattr(
+                target, "_differentiable_density"
+            ):
+                name = (
+                    target.__name__
+                    if isinstance(target, type)
+                    else type(target).__name__
+                )
+                raise ValueError(
+                    f"{label} needs a lazy backend, whose forward pass is"
+                    f" differentiable; {name} has none"
+                )
             fitted = sklearn_base.clone(estimator).fit(
                 start[support], y[support], **params_for(model_name, support)
             )

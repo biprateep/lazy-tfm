@@ -938,6 +938,24 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             raise ValueError(
                 "support part does not cover every class in stratify"
             )
+        if prov.chronological:
+            train_all = np.concatenate((support, queries))
+            held_all = np.concatenate((choosing, deciding))
+            true_chrono = (
+                (
+                    not (support.size and queries.size)
+                    or int(support.max()) < int(queries.min())
+                )
+                and (
+                    not (choosing.size and deciding.size)
+                    or int(choosing.max()) < int(deciding.min())
+                )
+                and (
+                    not (train_all.size and held_all.size)
+                    or int(train_all.max()) < int(held_all.min())
+                )
+            )
+            prov = dataclasses.replace(prov, chronological=true_chrono)
         return (support, queries, choosing, deciding), support_pool, prov
 
 

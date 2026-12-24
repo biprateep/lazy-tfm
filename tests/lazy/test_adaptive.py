@@ -763,7 +763,7 @@ def test_the_embeddings_kept_for_training_are_never_pickled_or_kept_by_fit(
     assert "_context" not in vars(tab.fit(X))
 
 
-def test_training_after_a_step_encodes_what_the_step_transform_gives(
+def test_training_after_a_step_reuses_fit_transform_without_retransforming(
     model, data, monkeypatch
 ):
     X, y = _as_images(data[0]), data[1]
@@ -774,16 +774,47 @@ def test_training_after_a_step_encodes_what_the_step_transform_gives(
         verbose_feature_names_out=False,
     ).set_output(transform="pandas")
     pipe = lazy.make_pipeline(target, *_pipeline(model, n_steps=1))
-    seen = []
-    encoded = lazy.Tabularizer._encoded
+    encoded_calls = []
+    fit_transform_outputs = []
+    transform_calls = 0
+    fit_through_inputs = []
+    orig_encoded = lazy.Tabularizer._encoded
+    orig_fit_transform = compose.ColumnTransformer.fit_transform
+    orig_transform = compose.ColumnTransformer.transform
+    orig_fit_through = lazy.Tabularizer._fit_through
 
-    def spy(self, X):
-        seen.append(X)
-        return encoded(self, X)
+    def spy_encoded(self, X):
+        encoded_calls.append(X)
+        return orig_encoded(self, X)
 
-    monkeypatch.setattr(lazy.Tabularizer, "_encoded", spy)
+    def spy_fit_transform(self, X, y=None, **params):
+        out = orig_fit_transform(self, X, y, **params)
+        if self is pipe[0]:
+            fit_transform_outputs.append(out)
+        return out
+
+    def spy_transform(self, X, **params):
+        nonlocal transform_calls
+        if self is pipe[0]:
+            transform_calls += 1
+        return orig_transform(self, X, **params)
+
+    def spy_fit_through(self, X, y, later, model, params_for):
+        fit_through_inputs.append(X)
+        return orig_fit_through(self, X, y, later, model, params_for)
+
+    monkeypatch.setattr(lazy.Tabularizer, "_encoded", spy_encoded)
+    monkeypatch.setattr(
+        compose.ColumnTransformer, "fit_transform", spy_fit_transform
+    )
+    monkeypatch.setattr(compose.ColumnTransformer, "transform", spy_transform)
+    monkeypatch.setattr(lazy.Tabularizer, "_fit_through", spy_fit_through)
     pipe.fit(X, y)
-    pd.testing.assert_frame_equal(seen[0], pipe[0].transform(X))
+    assert transform_calls == 0
+    assert encoded_calls == []
+    assert len(fit_transform_outputs) == 1
+    assert len(fit_through_inputs) == 1
+    assert fit_through_inputs[0] is fit_transform_outputs[0]
 
 
 def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
