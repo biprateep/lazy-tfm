@@ -142,7 +142,12 @@ def optimize_weights(
         objective: Proper score name: ``"auto"``, ``"crps"``, ``"nll"``,
             ``"brier"``, ``"log_loss"``, or ``"rps"``. On classification,
             ``"nll"`` aliases ``"log_loss"`` and ``"crps"`` aliases ``"rps"``
-            for ordered classes.
+            for ordered classes. For ``pooling="linear"`` with ``"nll"`` or
+            ``"log_loss"``, each member's density or true-class probability is
+            floored at :data:`~lazy.metrics.NLL_DENSITY_FLOOR` before mixing
+            (``-mean(log(sum_m w_m * max(p_{i,m}, floor)))``), so the
+            objective is smooth and convex on the simplex while matching each
+            member's exact loss at the vertices.
         y_grid: Optional grid for continuous laws. Linear CRPS uses the exact
             native union-knot QP when ``None``, or the mixture of
             ``member.on_grid(grid)`` when given. Geometric pools infer the grid
@@ -788,7 +793,13 @@ def _quadratic_eval(gram: _typing.FloatArray) -> _EvalFn:
 
 
 def _linear_nll_eval(p_true: _typing.FloatArray, floor: float) -> _EvalFn:
-    """Value, gradient, and Hessian evaluator for linear NLL / log loss."""
+    """Value, gradient, and Hessian evaluator for linear NLL / log loss.
+
+    Each member's density or true-class probability is floored at ``floor``
+    before mixing so the objective is smooth and convex on the simplex while
+    matching each member's exact loss at the vertices.
+    """
+    p_true = np.maximum(p_true, floor)
     n_rows, m_cnt = p_true.shape
     p_act = p_true[np.max(p_true, axis=1) > floor]
     c_loss = -float(n_rows - p_act.shape[0]) * math.log(floor) / float(n_rows)
@@ -805,13 +816,11 @@ def _linear_nll_eval(p_true: _typing.FloatArray, floor: float) -> _EvalFn:
             )
             return c_loss, zg, zh
         mix = p_act @ w
-        above = mix > floor
-        safe = np.where(above, mix, floor)
-        loss = c_loss - float(np.sum(np.log(safe))) / float(n_rows)
-        grad = -(p_act.T @ (np.where(above, 1.0 / safe, 0.0) / float(n_rows)))
+        loss = c_loss - float(np.sum(np.log(mix))) / float(n_rows)
+        grad = -(p_act.T @ ((1.0 / mix) / float(n_rows)))
         if not need_hess:
             return loss, grad, None
-        inv_sq = np.where(above, 1.0 / (safe * safe), 0.0) / float(n_rows)
+        inv_sq = (1.0 / (mix * mix)) / float(n_rows)
         hess = (p_act.T * inv_sq) @ p_act
         return loss, grad, 0.5 * (hess + hess.T)
 
@@ -1127,10 +1136,10 @@ def _solve_problem(
         w_opt, n_iter = _solve_slsqp(
             scaled_eval, m, multistart=not problem.convex
         )
-    _, s_grad, _ = scaled_eval(w_opt, False)
-    converged = bool(_kkt_gap(w_opt, s_grad) <= _KKT_ACCEPT_TOL)
     weights = _project_simplex(w_opt)
+    _, s_grad, _ = scaled_eval(weights, False)
     loss, _, _ = problem.eval_fn(weights, False)
+    converged = bool(_kkt_gap(weights, s_grad) <= _KKT_ACCEPT_TOL)
     return WeightOptimizationResult(
         weights=weights,
         objective=problem.objective,
@@ -1179,10 +1188,26 @@ def _solve_slsqp(
         w = _project_simplex(res.x)
         return w, float(obj_grad(w)[0]), int(res.nit)
 
-    base = np.full(n_members, 1.0 / float(n_members)) if x0 is None else x0
-    best_w, best_loss, total_iter = run_once(base)
-    if (b_loss := float(obj_grad(base)[0])) < best_loss:
-        best_w, best_loss = base, b_loss
+    base = (
+        np.full(n_members, 1.0 / float(n_members), dtype=np.float64)
+        if x0 is None
+        else x0
+    )
+    base_loss = float(obj_grad(base)[0])
+    best_w, best_loss = base, base_loss
+    min_accept = (
+        base_loss - 1e-13 * max(abs(base_loss), 1.0)
+        if x0 is None
+        else base_loss
+    )
+    improved = x0 is not None
+
+    def is_better(cand_loss: float) -> bool:
+        return cand_loss < (best_loss if improved else min_accept)
+
+    cw, c_loss, total_iter = run_once(base)
+    if is_better(c_loss):
+        best_w, best_loss, improved = cw, c_loss, True
     starts = [
         np.eye(n_members, dtype=np.float64)[i]
         for i in range(min(n_members, _MAX_VERTICES))
@@ -1194,15 +1219,17 @@ def _solve_slsqp(
         )
     for start in starts:
         s_loss = float(obj_grad(start)[0])
-        if not multistart and s_loss >= best_loss:
+        if not multistart and not is_better(s_loss):
             continue
-        if s_loss < best_loss:
-            best_w, best_loss = start, s_loss
+        if is_better(s_loss):
+            best_w, best_loss, improved = start, s_loss, True
         cw, c_loss, nit = run_once(start)
         total_iter += nit
-        if c_loss < best_loss:
-            best_w, best_loss = cw, c_loss
-    best_w, polish_iter = _polish_slsqp(eval_fn, best_w)
+        if is_better(c_loss):
+            best_w, best_loss, improved = cw, c_loss, True
+    w_pol, polish_iter = _polish_slsqp(eval_fn, best_w)
+    if improved or (polish_iter > 0 and is_better(float(obj_grad(w_pol)[0]))):
+        best_w = w_pol
     return best_w, total_iter + polish_iter
 
 
@@ -1264,6 +1291,7 @@ def _solve_newton(
         if gap <= _KKT_STOP_TOL:
             return w, n_iter
         n_iter = step
+        ulp_tol = 8.0 * float(np.finfo(np.float64).eps) * max(abs(loss), 1.0)
         h_scale = max(float(np.max(np.abs(np.diag(hess)))), 1e-30)
         accepted = False
         for power in (-16, -12, -9, -6, -3, 0):
@@ -1282,7 +1310,11 @@ def _solve_newton(
                 lt, gt, _ = eval_fn(wt, False)
                 if math.isfinite(lt) and (
                     lt <= loss + 1e-4 * alpha * slope
-                    or (alpha == 1.0 and _kkt_gap(wt, gt) < 0.5 * gap)
+                    or (
+                        alpha == 1.0
+                        and lt <= loss + ulp_tol
+                        and _kkt_gap(wt, gt) < 0.5 * gap
+                    )
                 ):
                     w, accepted = wt, True
                     break
