@@ -176,7 +176,8 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             standardized embeddings, side by side, then the standardized
             columns of the table, ``NaN`` as 0, each source multiplied by
             its factor of ``weights_`` and all by one number, so that a
-            column has a variance of 1 on average over the context; and,
+            column has a variance of 1 on average over the support rows and
+            training queries (excluding validation queries); and,
             but for ``"separate"``, the mask of the items a row has. It
             gives as many columns as the default reduction does within
             ``n_columns``. A module reads the standardized sources without
@@ -708,14 +709,14 @@ def initial(
     hidden: int,
     rng: np.random.Generator,
 ) -> dict[str, _typing.FloatArray]:
-    """The ``"mlp"`` network at step 0, drawn at random, scaled on the context.
+    """The ``"mlp"`` network at step 0, drawn at random, scaled on ``inputs``.
 
     Each layer's weights are drawn from a normal distribution of variance
     ``1 / n_inputs``; then each unit is scaled and shifted so that its
     value before ``tanh`` (or the output) has mean 0 and variance 1 over
-    the context's rows, those that have the source for a source's own
-    layers. So no unit starts saturated, and every output column starts
-    standardized.
+    the rows passed in ``inputs``, those that have the source for a
+    source's own layers. So no unit starts saturated, and every output
+    column starts standardized on those rows.
 
     Args:
         architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or

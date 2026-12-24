@@ -1993,6 +1993,85 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             parts.append(self.statistics_[column].transform(items))
         return _joined(parts)
 
+    def _fit_moments(
+        self,
+        blocks: Sequence[_typing.FloatArray],
+        others: _typing.FloatArray,
+        weights: str | Sequence[float] | None,
+        plan: _Plan,
+    ) -> _FittedMoments:
+        """Fits per-source standardization moments and weights on given rows.
+
+        Args:
+            blocks: Each item source's columns in the order of
+                :meth:`_item_keys`, shape (n_rows, width).
+            others: The numeric and encoded table columns, shape
+                (n_rows, n_tabular).
+            weights: Source weights as :attr:`weights` specifies.
+            plan: Reduction plan providing per-source weight overrides.
+
+        Returns:
+            Fitted moments, precisions, varying counts, and source weights.
+        """
+        keys = self._item_keys()
+        # Each source rounds at its own precision: an embedding or a block
+        # of statistics at its encoder's, the table at float64. A column
+        # read as its embedding has one encoder for both.
+        encoders = [
+            self.statistics_.get(column, self.encoders_[column])
+            if of == _STATISTICS
+            else self.encoders_[column]
+            for of, column in keys
+        ]
+        epsilons = [
+            *(float(np.finfo(encoder.precision).eps) for encoder in encoders),
+            float(np.finfo(np.float64).eps),
+        ]
+        moments = [
+            _finite_moments(block, eps)
+            for block, eps in zip(blocks, epsilons[:-1], strict=True)
+        ]
+        table_mean, table_scale, varies = _finite_moments(others, epsilons[-1])
+        n_tabular = others.shape[1]
+        table_scale = table_scale * self._spread(n_tabular)
+        # An encoded category counts as one column, as its scale makes it.
+        n_numeric = len(self.table_numeric_)
+        table_varying = int(varies[:n_numeric].sum())
+        start = n_numeric
+        for _, _, width in self.table_encoders_:
+            table_varying += int(varies[start : start + width].any())
+            start += width
+        # A column that is constant has no variance to share.
+        varying = [int(column_varies.sum()) for _, _, column_varies in moments]
+        if n_tabular:
+            varying.append(table_varying)
+        # A column's entry of a list of weights is each of its sources'.
+        places = {column: place for place, column in enumerate(self.encoders_)}
+        factors, totals = _factors(
+            weights,
+            varying,
+            len(places),
+            plan.weights,
+            [places[column] for _, column in keys] + [len(places)],
+        )
+        attributes: dict[str, Any] = {
+            "mean_": np.concatenate([np.empty(0), *(m for m, _, _ in moments)]),
+            "scale_": np.concatenate([np.ones(0), *(s for _, s, _ in moments)]),
+            "remainder_mean_": table_mean,
+            "remainder_scale_": table_scale,
+            "weights_": factors,
+        }
+        return _FittedMoments(
+            attributes=attributes,
+            epsilons=epsilons,
+            blocks=moments,
+            table_mean=table_mean,
+            table_scale=table_scale,
+            table_varies=varies,
+            varying=varying,
+            totals=totals,
+        )
+
     def _fit_reduction(
         self,
         blocks: list[_typing.FloatArray],
@@ -2039,52 +2118,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         present = [~np.isnan(block).all(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
         keys = self._item_keys()
-        # Each source rounds at its own precision: an embedding or a block
-        # of statistics at its encoder's, the table at float64. A column
-        # read as its embedding has one encoder for both.
-        encoders = [
-            self.statistics_.get(column, self.encoders_[column])
-            if of == _STATISTICS
-            else self.encoders_[column]
-            for of, column in keys
-        ]
-        epsilons = [
-            *(float(np.finfo(encoder.precision).eps) for encoder in encoders),
-            float(np.finfo(np.float64).eps),
-        ]
-        moments = [
-            _finite_moments(block, eps)
-            for block, eps in zip(blocks, epsilons[:-1], strict=True)
-        ]
-        table_mean, table_scale, varies = _finite_moments(others, epsilons[-1])
+        computed = self._fit_moments(blocks, others, weights, plan)
+        epsilons = computed.epsilons
+        moments = computed.blocks
+        table_mean = computed.table_mean
+        table_scale = computed.table_scale
+        varies = computed.table_varies
         n_tabular = others.shape[1]
-        table_scale = table_scale * self._spread(n_tabular)
-        # An encoded category counts as one column, as its scale makes it.
-        n_numeric = len(self.table_numeric_)
-        table_varying = int(varies[:n_numeric].sum())
-        start = n_numeric
-        for _, _, width in self.table_encoders_:
-            table_varying += int(varies[start : start + width].any())
-            start += width
-        # A column that is constant has no variance to share.
-        varying = [int(column_varies.sum()) for _, _, column_varies in moments]
-        if n_tabular:
-            varying.append(table_varying)
-        # A column's entry of a list of weights is each of its sources'.
-        places = {column: place for place, column in enumerate(self.encoders_)}
-        factors, totals = _factors(
-            weights,
-            varying,
-            len(places),
-            plan.weights,
-            [places[column] for _, column in keys] + [len(places)],
-        )
+        varying = computed.varying
+        factors = computed.weights
+        totals = computed.totals
         fitted: dict[str, Any] = {
-            "mean_": np.concatenate([np.empty(0), *(m for m, _, _ in moments)]),
-            "scale_": np.concatenate([np.ones(0), *(s for _, s, _ in moments)]),
-            "remainder_mean_": table_mean,
-            "remainder_scale_": table_scale,
-            "weights_": factors,
+            **computed.attributes,
             "noise_floor_": {},
             "table_block_": len(blocks),
         }
@@ -3102,9 +3147,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         later step and the clone's differentiable pass
         (:class:`~lazy.encoders.AdaptiveReducer`); if the table passes by
         ``columns=None`` (``table="keep"``), the model reads its columns beside
-        the network's. For ``"mlp"``, the fitted reduction is the default, which
+        the network's. Standardization moments, source weights, the global
+        input scale, step-0 layer initialization, and temporary clones of
+        ``later`` steps used during training and validation are fitted on
+        ``support | queries`` only, excluding validation queries. For
+        ``"mlp"``, the fitted reduction is the default, which
         the network must beat, scored by :meth:`_floor`. It sets the reduction,
-        ``_map``, and through it ``network_``, then ``history_``,
+        ``_map``, and through it ``network_``, stores the fitting-only moments
+        and weights when the network is kept (leaving the full-context moments
+        when the default is kept), then sets ``history_``,
         ``best_step_``, ``kept_``, ``default_loss_`` and ``context_rows_``,
         the rows on which the pipeline fits the later steps and the model
         next; it trains nothing, and sets none of them, if every column
@@ -3179,22 +3230,43 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if kept is None or not kept.shape[1]
             else torch.as_tensor(_numeric_values(kept, self._passing_table()))
         )
+        width = 0
+        if default is not None:
+            # The network replaces the default's columns but a table's
+            # that passes by columns=None (table="keep").
+            width = len(self.get_feature_names_out()) - (
+                0 if passed is None else passed.shape[1]
+            )
+            if not width:
+                # Every column passes beside the network, as when a refit
+                # of explain leaves out every column of items beside a
+                # table that passes by columns=None (table="keep"): there
+                # is nothing to train.
+                return self._table(self._reduced(blocks, others), rest)
         n_blocks = len(blocks)
         # The column of items of each input column; the table's, n_blocks,
         # is never dropped.
         owner = np.concatenate(
             [_owners(blocks), np.full(others.shape[1], n_blocks)]
         )
-        # Laid out once: a step changes only the dropped items and the
-        # network.
+        rng = np.random.default_rng(reducer.random_state)
+        parts = reducer.split(len(y), rng, stratify=stratify)
+        # Exclude validation queries (choosing | deciding), matching _floor.
+        fitting = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
+        generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
+        fit_moments = self._fit_moments(
+            [block[fitting] for block in blocks],
+            others[fitting],
+            self._weights_of(self._given(X)[1]),
+            self._plan_of(blocks, self._kept(rest)),
+        )
+        # Laid out once with fitting-only moments: a step changes only the
+        # dropped items and the network.
         joined, native = _standardized(
             [torch.as_tensor(block) for block in blocks],
             torch.as_tensor(others),
-            *self._moments(),
+            *fit_moments.standardization,
         )
-        rng = np.random.default_rng(reducer.random_state)
-        parts = reducer.split(len(y), rng, stratify=stratify)
-        generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         # The column of items of each source: an embedding and its block
         # of statistics are dropped together, as an item that predict
         # lacks has neither.
@@ -3207,20 +3279,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if default is None:
             training, weights = self._map.trainable()
         else:
-            # The network replaces the default's columns but a table's
-            # that passes by columns=None (table="keep").
-            width = len(self.get_feature_names_out()) - (
-                0 if passed is None else passed.shape[1]
-            )
-            if not width:
-                # Every column passes beside the network, as when a refit
-                # of explain leaves out every column of items beside a
-                # table that passes by columns=None (table="keep"): there
-                # is nothing to train.
-                return self._table(self._reduced(blocks, others), rest)
             training, weights = self._network(
-                reducer, default, width, outside, (joined, native), rng
+                reducer,
+                default,
+                width,
+                outside,
+                (joined[fitting], native[fitting]),
+                rng,
+                weights=fit_moments.weights,
             ).trainable()
+        train_later: list[Any] = []
+        if later:
+            # Fit temporary clones on fitting rows only so validation queries
+            # cannot leak through downstream preprocessing during training.
+            training.train(False)
+            with torch.no_grad():
+                fit_reduced = training(joined[fitting], native[fitting], fill)
+            fit_table = self._table(
+                fit_reduced.numpy(), _rows_of(rest, fitting), training
+            )
+            fit_y = y[fitting]
+            for step in later:
+                cloned = sklearn_base.clone(step).fit(fit_table, fit_y)
+                train_later.append(cloned)
+                fit_table = cloned.transform(fit_table)
 
         def features(drop: bool, rows: _typing.IntArray) -> Any:
             """Some rows' features as the model reads them, on the graph.
@@ -3253,7 +3335,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 columns = torch.cat(
                     [columns, passed[mapped].to(columns.dtype)], dim=1
                 )
-            for step in later:
+            for step in train_later:
                 columns = _steps.forward(step, columns)
             return columns if training.rowwise else columns[rows]
 
@@ -3332,6 +3414,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         if found is not None:
             self._map = found
+            # Store the fitting-only moments and weights that the kept network
+            # expects so transform() uses the same standardization as training.
+            self.__dict__.update(fit_moments.attributes)
         self.history_ = pd.DataFrame(
             history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
@@ -3482,17 +3567,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         outside: bool,
         context: tuple[Any, Any],
         rng: np.random.Generator,
+        *,
+        weights: _typing.FloatArray | None = None,
     ) -> _Network:
         """The ``"mlp"`` network at step 0, as a reduction.
 
         The sources are each embedding and block of statistics, and the
         table, unless it passes by ``columns=None`` (``table="keep"``)
         beside the network, as :func:`_standardized` lays
-        them out; each is multiplied by its factor of ``weights_``, and all
+        them out; each is multiplied by its factor of ``weights``, and all
         by one number, so that a column has a variance of 1 on average over
-        the context. A source of factor 0 that the default still gives
-        columns is read at a factor of 1: its weight sets its claim on the
-        budget, and the network does not read it as constant.
+        ``context`` (the fitting rows during training). A source of factor 0
+        that the default still gives columns is read at a factor of 1: its
+        weight sets its claim on the budget, and the network does not read it
+        as constant.
 
         Args:
             reducer: The settings.
@@ -3504,9 +3592,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 (``table="keep"``).
             outside: Whether the table passes by ``columns=None``
                 (``table="keep"``), beside the network's columns.
-            context: The context's sources and absent items, as
+            context: The fitting rows' sources and absent items, as
                 :func:`_standardized` gives them, torch tensors.
             rng: The generator that draws the weights.
+            weights: Optional per-source weighting factors, shape
+                (n_sources,); defaults to :attr:`weights_`.
 
         Returns:
             The reduction, of numpy arrays.
@@ -3527,7 +3617,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             keys.index(key)
             for key in default.origins(self._item_keys())[:width]
         )
-        factor = self.weights_[:n_sources].astype(np.float64)
+        source_weights = self.weights_ if weights is None else weights
+        factor = source_weights[:n_sources].astype(np.float64)
         factor[(factor == 0) & np.isin(np.arange(n_sources), order)] = 1.0
         weighted = joined * factor[owners]
         spread = math.sqrt(float(weighted.var(axis=0).mean()))
@@ -3810,13 +3901,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return torch.cat([reduced, others], dim=1)
 
     def _table(
-        self, reduced: _typing.FloatArray, rest: pd.DataFrame
+        self,
+        reduced: _typing.FloatArray,
+        rest: pd.DataFrame,
+        reduction: Any = None,
     ) -> pd.DataFrame:
         """The output table of some rows.
 
         Args:
             reduced: Their reduced columns, as :meth:`_reduced` gives them.
             rest: The other columns of the rows.
+            reduction: Optional reduction object defining column names and
+                passed table columns; defaults to ``self._map``.
 
         Returns:
             The reduced columns, with the index of ``rest``; if the
@@ -3824,14 +3920,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             passes unchanged or is selected, its columns kept, as
             ``remainder`` gives them.
         """
-        names = self.get_feature_names_out()
+        active = self._map if reduction is None else reduction
+        names = np.array(
+            active.names(
+                self._item_keys(), groups=getattr(self, "_groups", None)
+            ),
+            dtype=object,
+        )
         table = pd.DataFrame(
             reduced, index=rest.index, columns=names[: reduced.shape[1]]
         )
-        kept = self._kept(rest) if self._map.table_passes else None
+        kept = self._kept(rest) if active.table_passes else None
         if kept is None:
             return table
-        positions = getattr(self._map, "table_positions", None)
+        positions = getattr(active, "table_positions", None)
         if positions is not None:
             kept = kept.iloc[:, sorted(positions)]
         kept = kept.set_axis(names[reduced.shape[1] :], axis=1)
@@ -5993,6 +6095,37 @@ Moments = tuple[
     _typing.FloatArray,
 ]
 """``mean_``, ``scale_``, ``remainder_mean_`` and ``remainder_scale_``."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _FittedMoments:
+    """Standardization moments and source weights fitted on a row subset."""
+
+    attributes: dict[str, Any]
+    epsilons: list[float]
+    blocks: list[
+        tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]
+    ]
+    table_mean: _typing.FloatArray
+    table_scale: _typing.FloatArray
+    table_varies: npt.NDArray[np.bool_]
+    varying: list[int]
+    totals: _typing.FloatArray
+
+    @property
+    def standardization(self) -> Moments:
+        """``(mean_, scale_, remainder_mean_, remainder_scale_)``."""
+        return (
+            self.attributes["mean_"],
+            self.attributes["scale_"],
+            self.attributes["remainder_mean_"],
+            self.attributes["remainder_scale_"],
+        )
+
+    @property
+    def weights(self) -> _typing.FloatArray:
+        """Per-source weighting factors ``weights_``."""
+        return self.attributes["weights_"]
 
 
 class _Standardizing(abc.ABC):
