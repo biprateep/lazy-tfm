@@ -45,6 +45,7 @@ import pandas as pd
 import sklearn
 from sklearn import base as sklearn_base
 
+from lazy import _validation
 from lazy import grid as grid_lib
 from lazy.encoders import _adaptive
 from lazy.encoders import _training
@@ -555,6 +556,38 @@ def _encode_value(
                     "include_paths=False; pass include_paths=True to export it"
                 )
             return value
+
+    if (
+        param_name == "validation"
+        and _validation._is_seq(value)  # noqa: SLF001 - shared validation contract.
+        and not isinstance(
+            value, (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
+        )
+        and len(value) == 2
+        and (
+            _validation._is_separate(value[0], value[1])  # noqa: SLF001 - shared validation contract.
+            or (
+                _validation._is_seq(value[0])  # noqa: SLF001 - shared validation contract.
+                and not isinstance(
+                    value[0], (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
+                )
+                and bool(value[0])
+                and all(
+                    _validation._is_seq(r) or isinstance(r, np.ndarray)  # noqa: SLF001 - shared validation contract.
+                    for r in value[0]
+                )
+                and _validation._is_seq(value[1])  # noqa: SLF001 - shared validation contract.
+                and not isinstance(
+                    value[1], (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
+                )
+                and all(isinstance(v, str) for v in value[1])
+            )
+        )
+    ):
+        raise ValueError(
+            f"{path}: separate (X_val, y_val) validation data is not "
+            "serializable to config JSON"
+        )
 
     if value is None or isinstance(value, (bool, int, str)):
         return value
