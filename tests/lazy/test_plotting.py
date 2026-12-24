@@ -2,9 +2,11 @@
 # Copyright (c) 2025 Biprateep Dey
 """Smoke tests: the diagnostics must draw cleanly and honour a given axes."""
 
+import io
 import warnings
 
 import matplotlib as mpl
+from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -16,6 +18,8 @@ from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import plotting
+from lazy.plotting import _figures
+from lazy.plotting import _interp_style
 
 
 @pytest.fixture
@@ -974,3 +978,130 @@ def test_beeswarm_omits_nonfinite_attributions_and_reports_count():
         assert "Omitted: 4 non-finite points." in drawn_bad.caption
     finally:
         plt.close(drawn_bad.figure)
+
+
+def test_wrap_text_prefers_underscores_and_spaces_before_midword_breaks():
+    font = font_manager.FontProperties(
+        family=_interp_style.RC_PARAMS["font.family"],
+        size=10.0,
+    )
+    max_pt = 150.0
+
+    assert _figures.wrap_text("short_name", max_pt, font) == "short_name"
+
+    snake = "very_long_astrophysical_feature_name_with_units_in_parsecs"
+    wrapped_snake = _figures.wrap_text(snake, max_pt, font)
+    snake_lines = wrapped_snake.split("\n")
+    assert len(snake_lines) > 1
+    assert "".join(snake_lines) == snake
+    assert all(line.endswith("_") for line in snake_lines[:-1])
+
+    spaced = "very long astrophysical feature name with units in parsecs"
+    wrapped_spaced = _figures.wrap_text(spaced, max_pt, font)
+    spaced_lines = wrapped_spaced.split("\n")
+    assert len(spaced_lines) > 1
+    assert " ".join(spaced_lines) == spaced
+
+    unbroken = "supercalifragilisticexpialidociousfeaturenamewithoutseparators"
+    wrapped_unbroken = _figures.wrap_text(unbroken, max_pt, font)
+    unbroken_lines = wrapped_unbroken.split("\n")
+    assert len(unbroken_lines) > 1
+    assert "".join(unbroken_lines) == unbroken
+    assert all(
+        _figures.measure(line, font) <= max_pt for line in unbroken_lines
+    )
+
+    leading = "_leading_underscore_segment_name_that_wraps_across_lines"
+    leading_lines = _figures.wrap_text(leading, max_pt, font).split("\n")
+    assert len(leading_lines) > 1
+    assert all(line != "_" for line in leading_lines)
+    assert leading_lines[0].startswith("_leading")
+
+
+@pytest.mark.parametrize(
+    ("names", "n_members", "stage"),
+    [
+        (("feat_a", "feat_b", "feat_c"), None, None),
+        (("feat_a",), 3, "very_long_custom_preprocessing_stage"),
+        (
+            (
+                "photometric_redshift_colour_g_minus_r_corrected_for_extinction",
+                "feat_b",
+                "feat_c",
+            ),
+            None,
+            None,
+        ),
+        (
+            (
+                "photometric_redshift_colour_g_minus_r_corrected_for_extinction",
+                (
+                    "spectroscopic_metallicity_iron_over_hydrogen_"
+                    "aperture_corrected"
+                ),
+                "feat_c",
+            ),
+            None,
+            None,
+        ),
+    ],
+)
+def test_plot_importance_wraps_column_width_title_without_clipping_or_overlap(
+    names, n_members, stage
+):
+    rng = np.random.default_rng(0)
+    exp = lazy.interp.Explanation(
+        "shapley",
+        lazy.interp._check_metric("crps"),
+        names,
+        rng.normal(size=(1, 10, len(names))),
+        np.zeros((1, 10)),
+        None,
+        levels=("column",) * len(names),
+        sources=names,
+        n_members=n_members,
+        stage=stage,
+    )
+    drawn = exp.plot()
+    try:
+        for dpi in (100, 300):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                drawn.figure.savefig(io.BytesIO(), format="png", dpi=dpi)
+            layout_warnings = [
+                str(w.message)
+                for w in caught
+                if "constrained_layout" in str(w.message)
+            ]
+            assert not layout_warnings
+            renderer = drawn.figure.canvas.get_renderer()
+            fig_box = drawn.figure.get_window_extent(renderer=renderer)
+            st_box = drawn.figure._suptitle.get_window_extent(renderer=renderer)
+            title_box = drawn.axes[0].title.get_window_extent(renderer=renderer)
+            ax_box = drawn.axes[0].get_window_extent(renderer=renderer)
+            assert st_box.x0 >= fig_box.x0 - 1.0
+            assert st_box.x1 <= fig_box.x1 + 1.0
+            assert st_box.y0 >= title_box.y1 - 1.0
+            assert ax_box.width >= 0.45 * fig_box.width
+            assert ax_box.height > 15.0
+            tick_items = [
+                (label.get_text(), label.get_window_extent(renderer=renderer))
+                for label in drawn.axes[0].get_yticklabels()
+            ]
+            for text, box in tick_items:
+                assert box.x0 >= fig_box.x0 - 1.0
+                assert box.x1 <= fig_box.x1 + 1.0
+                assert box.y0 >= fig_box.y0 - 1.0
+                assert box.y1 <= st_box.y0 + 1.0
+                lines = text.split("\n")
+                raw = "".join(lines)
+                assert raw in names
+                if len(lines) > 1:
+                    assert all(line.endswith("_") for line in lines[:-1])
+            ordered = sorted(tick_items, key=lambda item: -item[1].y0)
+            for (_, upper), (_, lower) in zip(
+                ordered, ordered[1:], strict=False
+            ):
+                assert upper.y0 >= lower.y1 - 1.0
+    finally:
+        plt.close(drawn.figure)

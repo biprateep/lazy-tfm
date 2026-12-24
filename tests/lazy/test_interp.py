@@ -449,7 +449,7 @@ def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
         assert len(error_bars) == bool(uncertainty)
     assert _labels(drawn.axes[0]) == ["c", "b", "a"]
     kind = "attribution" if signed else "absolute attribution"
-    assert drawn.figure.get_suptitle() == (
+    assert " ".join(drawn.figure.get_suptitle().split()) == (
         f"Shapley values at the input: mean {kind}"
     )
     assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
@@ -484,7 +484,7 @@ def test_the_plot_names_an_ensemble_and_the_pixels_its_encoder_crops(crops):
         dataclasses.replace(explanation, element_grids=None).plot()
     drawn = explanation.plot()
     plt.close(drawn.figure)
-    assert drawn.figure.get_suptitle().endswith(
+    assert " ".join(drawn.figure.get_suptitle().split()).endswith(
         "at the input, by column and element (ensemble of 2): mean attribution"
     )
     sentence = (
@@ -2826,7 +2826,7 @@ def test_context_rows_are_the_features_of_the_column_plots():
     top = np.argsort(-np.abs(means), kind="stable")[:4]
     assert _labels(drawn.axes[0]) == [names[k] for k in top]
     np.testing.assert_allclose(_widths(drawn.axes[0]), means[top])
-    title = drawn.figure.get_suptitle()
+    title = " ".join(drawn.figure.get_suptitle().split())
     assert title == (
         "Leave one out at the context, by context row: mean influence"
     )
@@ -2849,7 +2849,7 @@ def test_a_context_plot_highlights_a_row_and_draws_a_dot_per_row(kind):
     explanation = _context_explanation()
     drawn = explanation.plot(kind=kind, highlight=5)
     plt.close(drawn.figure)
-    assert drawn.figure.get_suptitle().endswith(
+    assert " ".join(drawn.figure.get_suptitle().split()).endswith(
         "mean influence" if kind == "bar" else "influence on each explained row"
     )
     assert "explained row 5's own influence." in drawn.caption
@@ -2989,7 +2989,9 @@ def test_the_context_plots_of_an_ensemble_name_its_members(data, model):
         density,
     ):
         plt.close(drawn.figure)
-        assert "(ensemble of 2): " in drawn.figure.get_suptitle()
+        assert "(ensemble of 2): " in " ".join(
+            drawn.figure.get_suptitle().split()
+        )
 
 
 # -- the half-step sums of integrated gradients ------------------------------

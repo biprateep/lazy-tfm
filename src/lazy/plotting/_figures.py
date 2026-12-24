@@ -17,6 +17,7 @@ import math
 import numbers
 import os
 import pathlib
+import re
 import typing
 
 import matplotlib as mpl
@@ -24,6 +25,7 @@ from matplotlib import axes as mpl_axes
 from matplotlib import colors
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
+from matplotlib import text as mpl_text
 from matplotlib import ticker
 from matplotlib.backends import backend_agg
 import numpy as np
@@ -289,12 +291,84 @@ def measure(text: str, font: font_manager.FontProperties) -> float:
     return float(width) * 72.0 / dpi
 
 
+def wrap_text(
+    text: str, max_pt: float, font: font_manager.FontProperties
+) -> str:
+    """Wraps text to a width in points, breaking at spaces or underscores first.
+
+    Existing newlines are preserved. Within each paragraph, breaks are placed
+    at spaces or after runs of underscores (keeping leading underscores attached
+    to the following segment). A single unbroken segment is split mid-word only
+    when it still exceeds ``max_pt`` on its own line.
+
+    Args:
+        text: The text to wrap.
+        max_pt: Maximum line width, in points, measured via :func:`measure`.
+        font: Font properties used for measuring rendered text width.
+
+    Returns:
+        The wrapped text joined by newline characters.
+    """
+
+    def fits(sample: str) -> bool:
+        return measure(sample, font) <= max_pt
+
+    def split_hard(chunk: str) -> list[str]:
+        parts: list[str] = []
+        while chunk:
+            if fits(chunk) or len(chunk) == 1:
+                parts.append(chunk)
+                break
+            lo, hi = 1, len(chunk)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits(chunk[:mid]):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            parts.append(chunk[:lo])
+            chunk = chunk[lo:]
+        return parts
+
+    out_lines: list[str] = []
+    for paragraph in text.split("\n"):
+        if not paragraph or fits(paragraph):
+            out_lines.append(paragraph)
+            continue
+        tokens: list[tuple[str, str]] = []
+        for w_idx, word in enumerate(paragraph.split(" ")):
+            sub_pieces = re.findall(r"_*[^_]+_*|_+", word) or [""]
+            for s_idx, piece in enumerate(sub_pieces):
+                sep = " " if (w_idx > 0 and s_idx == 0) else ""
+                tokens.append((sep, piece))
+        current = ""
+        for sep, piece in tokens:
+            candidate = f"{current}{sep}{piece}" if current else piece
+            if fits(candidate):
+                current = candidate
+                continue
+            if current:
+                out_lines.append(current)
+                current = ""
+            if fits(piece):
+                current = piece
+            else:
+                chunks = split_hard(piece)
+                out_lines.extend(chunks[:-1])
+                current = chunks[-1]
+        if current or not tokens:
+            out_lines.append(current)
+    return "\n".join(out_lines)
+
+
 def suptitle(
     figure: mpl_figure.Figure | mpl_figure.SubFigure,
     head: str,
     n_members: int | None,
     tail: str,
-) -> None:
+    *,
+    wrap: bool = False,
+) -> mpl_text.Text:
     """Titles an attribution figure: what, where, the ensemble, and how.
 
     Args:
@@ -302,10 +376,24 @@ def suptitle(
         head: The method, the stage and the level.
         n_members: The ensemble's number of members; ``None`` for none.
         tail: What the figure shows.
+        wrap: Whether to wrap the title to the figure's width in points using
+            :func:`wrap_text` before placing it.
+
+    Returns:
+        The matplotlib text artist created by ``figure.suptitle``.
     """
     pooled = "" if n_members is None else f" (ensemble of {n_members})"
-    figure.suptitle(
-        f"{head}{pooled}: {tail}",
+    text = f"{head}{pooled}: {tail}"
+    if wrap:
+        max_pt = (figure.bbox.width / figure.dpi) * 72.0 * 0.98
+        font = font_manager.FontProperties(
+            family=_interp_style.RC_PARAMS["font.family"],
+            size=mpl.rcParams["figure.titlesize"],
+            weight="bold",
+        )
+        text = wrap_text(text, max_pt, font)
+    return figure.suptitle(
+        text,
         color=_interp_style.INK,
         x=0.0,
         ha="left",

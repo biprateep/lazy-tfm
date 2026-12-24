@@ -8,18 +8,19 @@ from collections.abc import Sequence
 import dataclasses
 import math
 import numbers
-import textwrap
 from typing import Any
 
 import matplotlib as mpl
 from matplotlib import axes as mpl_axes
 from matplotlib import figure as mpl_figure
+from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
 from lazy import _dependence
+from lazy.plotting import _figures
 from lazy.plotting import _guard  # noqa: F401 - checks matplotlib on import.
 from lazy.plotting import _interp_style
 from lazy.plotting import style
@@ -417,9 +418,23 @@ def plot_dependence(
         else table.iloc[:, idx].copy()
     )
 
-    xlabel = textwrap.fill(
-        dep.feature, width=30, break_long_words=True, break_on_hyphens=True
+    fig_w_pt = (target_ax.figure.bbox.width / target_ax.figure.dpi) * 72.0
+    label_max_pt = (
+        0.78 * fig_w_pt
+        if created
+        else max(
+            72.0,
+            min(
+                0.78 * fig_w_pt,
+                0.95 * target_ax.get_position().width * fig_w_pt,
+            ),
+        )
     )
+    label_font = font_manager.FontProperties(
+        family=_interp_style.RC_PARAMS["font.family"],
+        size=mpl.rcParams["axes.labelsize"],
+    )
+    xlabel = _figures.wrap_text(dep.feature, label_max_pt, label_font)
     target_ax.set_xlabel(xlabel, color=_interp_style.INK_SECONDARY)
     target_ax.spines["top"].set_visible(False)
     target_ax.spines["right"].set_visible(False)
@@ -442,11 +457,13 @@ def plot_dependence(
     if created:
         handles, labels = target_ax.get_legend_handles_labels()
         ncol = min(max(len(handles), 1), 2 if dep.task == "regression" else 3)
-        title = textwrap.fill(
-            f"Dependence on {dep.feature}",
-            width=30,
-            break_long_words=True,
-            break_on_hyphens=True,
+        title_font = font_manager.FontProperties(
+            family=_interp_style.RC_PARAMS["font.family"],
+            size=mpl.rcParams["figure.titlesize"],
+            weight="bold",
+        )
+        title = _figures.wrap_text(
+            f"Dependence on {dep.feature}", 0.96 * fig_w_pt, title_font
         )
         target_ax.figure.suptitle(
             title,

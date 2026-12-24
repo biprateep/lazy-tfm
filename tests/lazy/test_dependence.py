@@ -960,20 +960,56 @@ def test_many_class_unordered_ice_jitter_does_not_overlap_neighbors():
         plt.close(drawn.figure)
 
 
-def test_long_feature_name_wraps_without_clipping():
-    name = "very_long_astrophysical_feature_name_with_units_in_parsecs"
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [
+        (
+            "very_long_astrophysical_feature_name_with_units_in_parsecs",
+            "underscore",
+        ),
+        ("very long astrophysical feature name with units in parsecs", "space"),
+        (
+            "supercalifragilisticexpialidociousfeaturenamewithoutseparators",
+            "unbroken",
+        ),
+    ],
+)
+def test_long_feature_name_wraps_without_clipping(name, mode):
     X = pd.DataFrame({name: np.linspace(0.0, 1.0, 8), "x1": np.zeros(8)})
     dep = interp.dependence(_AdditiveNormalModel(), X, name, n_grid=4)
     drawn = dep.plot()
     try:
-        drawn.figure.canvas.draw()
-        renderer = drawn.figure.canvas.get_renderer()
-        fig_box = drawn.figure.get_window_extent(renderer=renderer)
-        xl_box = drawn.ax.xaxis.label.get_window_extent(renderer=renderer)
-        st_box = drawn.figure._suptitle.get_window_extent(renderer=renderer)
-        for label, box in (("xlabel", xl_box), ("suptitle", st_box)):
-            assert box.x0 >= fig_box.x0 - 1.0, f"{label} clipped left: {box}"
-            assert box.x1 <= fig_box.x1 + 1.0, f"{label} clipped right: {box}"
+        xlabel_lines = drawn.ax.get_xlabel().split("\n")
+        assert len(xlabel_lines) > 1
+        title_lines = drawn.figure._suptitle.get_text().split("\n")
+        if mode == "underscore":
+            assert "".join(xlabel_lines) == name
+            assert all(line.endswith("_") for line in xlabel_lines[:-1])
+            assert all(
+                line.endswith("_") or " " in line for line in title_lines[:-1]
+            )
+            assert "".join(title_lines).replace(" ", "") == (
+                f"Dependence on {name}".replace(" ", "")
+            )
+        elif mode == "space":
+            assert " ".join(xlabel_lines) == name
+            assert " ".join(title_lines) == f"Dependence on {name}"
+        else:
+            assert "".join(xlabel_lines) == name
+        for dpi in (100, 300):
+            drawn.figure.set_dpi(dpi)
+            drawn.figure.canvas.draw()
+            renderer = drawn.figure.canvas.get_renderer()
+            fig_box = drawn.figure.get_window_extent(renderer=renderer)
+            xl_box = drawn.ax.xaxis.label.get_window_extent(renderer=renderer)
+            st_box = drawn.figure._suptitle.get_window_extent(renderer=renderer)
+            for label, box in (("xlabel", xl_box), ("suptitle", st_box)):
+                assert box.x0 >= fig_box.x0 - 1.0, (
+                    f"{label} clipped left at {dpi} dpi: {box}"
+                )
+                assert box.x1 <= fig_box.x1 + 1.0, (
+                    f"{label} clipped right at {dpi} dpi: {box}"
+                )
     finally:
         plt.close(drawn.figure)
 

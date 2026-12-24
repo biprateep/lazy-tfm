@@ -428,7 +428,7 @@ def test_the_plot_title_names_the_levels(films):
     assert frame.attrs["levels"] == explanation.levels
     drawn = explanation.plot()
     plt.close(drawn.figure)
-    title = drawn.figure._suptitle.get_text()
+    title = " ".join(drawn.figure._suptitle.get_text().split())
     assert title.endswith("at the input, by column and patch: mean attribution")
 
 
