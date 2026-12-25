@@ -298,11 +298,11 @@ def _rebuild_caches(self):
         self._record_missing(handle)
 ```
 
-TabICL, Kumo Tabular, LimiX-2 and Causilo implement both hooks. A backend whose
-handles hold no cache keeps the defaults, which pickle a handle whole and
-rebuild nothing. TabPFN's regressors still pickle their caches.
-`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds
-its caches.
+TabICL, Kumo Tabular, LimiX-2, Causilo and EXAONE Tabular implement both hooks.
+A backend whose handles hold no cache keeps the defaults, which pickle a handle
+whole and rebuild nothing. TabPFN's regressors still pickle their caches.
+`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds its
+caches.
 
 The base class resolves `device` into `device_` (`"cpu"`, `"cuda"`, `"cuda:<index>"` or
 `"mps"`) before the checkpoint is loaded, and sets `mixed_precision_` only on
@@ -395,10 +395,10 @@ its repository build). The default downloads the backend's `pinned_source`.
 PyPI refuses a package that depends on a Git URL, so an extra cannot install a
 model whose code is only in a repository. Such a backend describes the
 repository in a `PinnedSource` (`src/lazy/models/_pinned_source.py`) and sets
-it as its `pinned_source`; `src/lazy/models/_limix_source.py` is the example to
-follow. A `PinnedSource` names the commit the backend was validated on, the
-packages the backend runs with a hash of their files, and an `importer` that
-imports them and returns the modules the backend uses.
+it as its `pinned_source`; `src/lazy/models/_exaone_source.py` is the shortest
+example to follow. A `PinnedSource` names the commit the backend was validated
+on, the packages the backend runs with a hash of their files, and an `importer`
+that imports them and returns the modules the backend uses.
 
 The base class then finds the code on first use: in a checkout that an
 environment variable names, in an installed copy, or in lazy's own cache, into

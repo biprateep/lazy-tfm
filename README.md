@@ -66,13 +66,13 @@ warning.
 
 ## What is in the package
 
-- **Models.** Six backends, each with pinned checkpoints and a pinned
+- **Models.** Seven backends, each with pinned checkpoints and a pinned
   recipe for every version. `LazyModel(name)` picks one by name.
 - **Distributions.** Each model returns its native distribution
   (`predict_distribution`). `predict_quantiles`, `predict_interval`,
   `predict_cdf` and `predict_pit` come from it, and `predict_proba` gives its
   density on a grid.
-- **Classification.** All six backends classify, through each model's
+- **Classification.** All seven backends classify, through each model's
   upstream classifier. `predict_proba` gives class probabilities and
   `predict_set` credible sets. `lazy.calibration` recalibrates them, adapts
   them to a shifted label prior, and gives split-conformal sets.
@@ -112,6 +112,7 @@ warning.
 | LimiX-2 | `"limix"` | v2 | a histogram | `limix` |
 | Kumo Tabular | `"kumo"` | v1-large, v1-medium, v1-small | quantiles | `kumo` |
 | Causilo | `"causilo"` | v1.5, v1.0 | quantiles | `causilo` |
+| EXAONE Tabular | `"exaone"` | v1.5, v1.5-fast | quantiles | `exaone` |
 
 `LazyModel()` with no name gives TabPFN v3.5. Without a GPU, TabICLv2,
 Causilo v1.0 and Kumo Tabular v1-small run on a CPU, and TabPFN v3.5-fast up
@@ -138,7 +139,7 @@ pip install 'lazy-tfm[all]'         # every backend and extra, but tirex
 default wheel carries CUDA's libraries, several GB; the installation page
 gives the recipe for the CPU-only wheel.
 
-PyPI cannot install everything that TabFM and LimiX-2 need, so
+PyPI cannot install everything that TabFM, LimiX-2 and EXAONE Tabular need, so
 `lazy setup` completes them after their extras. The [installation page](https://lazy-tfm.readthedocs.io/en/latest/installation.html)
 lists every extra and explains each backend's needs.
 

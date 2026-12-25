@@ -33,9 +33,10 @@ the same. What each package returns for a regression differs:
 - TabICL's `TabICLRegressor.predict` returns the mean by default, and
   `output_type="quantiles"` returns quantiles at the levels in `alphas`
   ([API](https://tabicl.readthedocs.io/en/latest/api.html)).
-- TabFM's regressor predicts one value per row, LimiX's `predict` returns
-  the mean of its distribution, and Kumo Tabular predicts quantiles (see
-  {doc}`../models/tabfm`, {doc}`../models/limix` and {doc}`../models/kumo`).
+- TabFM's regressor predicts one value per row, LimiX's and EXAONE Tabular's
+  `predict` returns the mean of its distribution, and Kumo Tabular predicts
+  quantiles (see {doc}`../models/tabfm`, {doc}`../models/limix`,
+  {doc}`../models/exaone` and {doc}`../models/kumo`).
 
 lazy adds the following to every model:
 

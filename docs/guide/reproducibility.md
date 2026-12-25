@@ -177,6 +177,8 @@ generator on every device and moves them to the device, and the same
 `random_state` gives the same ensemble on a CPU and on a GPU. On a CPU these
 are NVIDIA's own draws. A Kumo model saved by lazy before 0.6 still draws on
 the device it runs on, so it repeats its answers on the same kind of device.
+The package of EXAONE Tabular also draws on the GPU that runs the model, and
+lazy draws its members on a CPU generator too.
 
 Each backend was fitted afresh on each device, in float32 with
 `random_state=0`, on 300 `california_housing` rows, and predicted 50 more:

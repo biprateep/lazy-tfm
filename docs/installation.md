@@ -13,6 +13,7 @@ pip install 'lazy-tfm[tabfm]'      # + the TabFM backend
 pip install 'lazy-tfm[limix]'      # + the LimiX-2 backend's dependencies
 pip install 'lazy-tfm[kumo]'       # + the Kumo Tabular backend's dependencies
 pip install 'lazy-tfm[causilo]'    # + the Causilo backend
+pip install 'lazy-tfm[exaone]'     # + the EXAONE Tabular backend's dependencies
 pip install 'lazy-tfm[encoders]'   # + the pretrained encoders of images, spectra, text and time series
 pip install 'lazy-tfm[tirex]'      # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[tfc-t0]'     # + the encoders and t0-gamma (Apache-2.0)
@@ -81,7 +82,7 @@ Apple GPU; {doc}`guide/hardware` states what runs there and on AMD GPUs.
 
 ## Specific backend installation notes
 
-PyPI cannot install everything two of the backends need. After installing
+PyPI cannot install everything three of the backends need. After installing
 their extras, `lazy setup` completes them, and is safe to run again:
 
 ```console
@@ -119,6 +120,12 @@ lazy setup
 - **Causilo.** The extra installs Nums AI's `causilo` package from PyPI.
   lazy fetches the weights from the pinned revisions itself; see
   {doc}`models/causilo`.
+- **EXAONE Tabular.** `lazy` downloads the creators' code (~3 MB) as it does
+  LimiX's, on first use or ahead of time with `lazy setup` or
+  `lazy.download_checkpoint("exaone")`, and checks it against a hash. To use
+  your own checkout instead, set `LAZY_EXAONE_SRC` to it. The code uses
+  `triton` on an NVIDIA GPU where it is installed, and runs without it
+  otherwise; see {doc}`models/exaone`.
 
 ## Listing and downloading checkpoints
 
@@ -133,17 +140,18 @@ lazy models
 lazy download tabpfn:v2.5 tabicl
 ```
 
-TabPFN v2 to v3, TabICL, Causilo and Kumo Tabular classify with separate
-weights of their own, pinned with `:classifier` keys (`tabpfn:v2:classifier`,
-`tabpfn:v2.5:classifier`, `tabpfn:v2.6:classifier`, `tabpfn:v3:classifier`,
-`tabicl:v2:classifier`, `causilo:v1.0:classifier`, `causilo:v1.5:classifier`,
-`kumo:v1-small:classifier`, `kumo:v1-medium:classifier`,
-`kumo:v1-large:classifier`), which `lazy models` lists right after each
-version. `lazy download <name>` fetches both the regressor's and classifier's
-weights together so a compute node with no network can run either task; in
-Python, call {func}`lazy.download_checkpoint` with both keys if both tasks are
-needed. TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2 classify with the same
-checkpoint file they use for regression.
+TabPFN v2 to v3, TabICL, Causilo, Kumo Tabular and EXAONE Tabular classify with
+separate weights of their own, pinned with `:classifier` keys
+(`tabpfn:v2:classifier`, `tabpfn:v2.5:classifier`, `tabpfn:v2.6:classifier`,
+`tabpfn:v3:classifier`, `tabicl:v2:classifier`, `causilo:v1.0:classifier`,
+`causilo:v1.5:classifier`, `kumo:v1-small:classifier`,
+`kumo:v1-medium:classifier`, `kumo:v1-large:classifier`,
+`exaone:v1.5:classifier`, `exaone:v1.5-fast:classifier`), which `lazy models`
+lists right after each version. `lazy download <name>` fetches both the
+regressor's and classifier's weights together so a compute node with no network
+can run either task; in Python, call {func}`lazy.download_checkpoint` with both
+keys if both tasks are needed. TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2
+classify with the same checkpoint file they use for regression.
 
 ## Installation from source
 

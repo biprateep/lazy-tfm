@@ -25,7 +25,8 @@ reads them from the pinned checkpoint before it first predicts (TabPFN as
 it loads), and downloads the checkpoint if this machine lacks it. To load a
 file without a network connection, warm the cache first (see
 {doc}`clusters`). A LimiX-2 file also needs LimiX's source, which lazy loads
-before the file (see {doc}`../installation`).
+before the file, and an EXAONE Tabular file needs the source of that model
+before the first prediction (see {doc}`../installation`).
 
 What happens to the key/value cache depends on the backend:
 
@@ -35,6 +36,7 @@ What happens to the key/value cache depends on the backend:
 | TabICL, LimiX-2, Kumo Tabular | Left out, and rebuilt from the context before the first prediction, on the device where the model loads. LimiX-2 rebuilds every member's cache if they all fit within 0.6 of the memory the process may still allocate there, and otherwise none, and issues `PerformanceWarning`. |
 | TabFM | None to keep: TabFM fills its cache inside every `predict` call. |
 | Causilo | Left out with each upstream regressor, which is fitted again from the context before the first prediction, on the device where the model loads. |
+| EXAONE Tabular | Left out with each member's preprocessing, and both are rebuilt from the context before the first prediction, on the device where the model loads. It rebuilds every member's cache if they all fit within 0.8 of the free host memory, and otherwise none, and issues `PerformanceWarning`. |
 
 ## Loading on another device
 

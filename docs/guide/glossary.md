@@ -22,10 +22,10 @@ augmentation
   image. It trains nothing. See {doc}`augmentation`.
 
 backend
-  One of the six models in lazy, reached by its registered name
-  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"` or `"causilo"`)
-  through {class}`~lazy.models.lazy_model.LazyModel`, or by its class. See
-  {doc}`interface`.
+  One of the seven models in lazy, reached by its registered name
+  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"`, `"causilo"` or
+  `"exaone"`) through {class}`~lazy.models.lazy_model.LazyModel`, or by its
+  class. See {doc}`interface`.
 
 bag
   The random subset of the context rows that one member sees, with
