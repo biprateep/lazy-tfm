@@ -96,9 +96,11 @@ values broadening them.
 ## Which model should I use?
 
 With a GPU, the default TabPFN-3.5 is close to the most accurate model at a
-fraction of the cost. Without one, TabICLv2, Causilo v1.0 and Kumo Tabular
-v1-small run on a CPU, and TabPFN-3.5-fast runs up to about 5,000 rows (check
-`lazy.models.capabilities(name, version).cpu_friendly` programmatically). For
-commercial use, TabICLv2, TabPFN-2 and Kumo Tabular have permissive weight
-licenses, and on DC1 LimiX-2 performs best when the training set is biased.
-{doc}`choosing` gives the reasons.
+fraction of the cost. When it is too slow, a single member of EXAONE Tabular's
+Fast weights has a similar CRPS in about a tenth of the time (their license
+allows only research and education). Without a GPU, TabICLv2, Causilo v1.0 and
+Kumo Tabular v1-small run on a CPU, and TabPFN-3.5-fast runs up to about 5,000
+rows (check `lazy.models.capabilities(name, version).cpu_friendly`
+programmatically). For commercial use, TabICLv2, TabPFN-2 and Kumo Tabular have
+permissive weight licenses, and on DC1 LimiX-2 performs best when the training
+set is biased. {doc}`choosing` gives the reasons.
