@@ -14,12 +14,13 @@ pip install 'lazy-tfm[limix]'      # + the LimiX-2 backend's dependencies
 pip install 'lazy-tfm[kumo]'       # + the Kumo Tabular backend's dependencies
 pip install 'lazy-tfm[causilo]'    # + the Causilo backend
 pip install 'lazy-tfm[exaone]'     # + the EXAONE Tabular backend's dependencies
+pip install 'lazy-tfm[tabpoint]'   # + the TabPOINT backend's dependencies (noncommercial license)
 pip install 'lazy-tfm[encoders]'   # + the pretrained encoders of images, spectra, text and time series
 pip install 'lazy-tfm[tirex]'      # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[tfc-t0]'     # + the encoders and t0-gamma (Apache-2.0)
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
 pip install 'lazy-tfm[qp]'         # + qp interoperability (to_qp / from_qp, for RAIL)
-pip install 'lazy-tfm[all]'        # + everything above but tirex (includes tfc-t0)
+pip install 'lazy-tfm[all]'        # + everything above but tirex and tabpoint (includes tfc-t0)
 ```
 
 `[tabpfn]` remains as an empty compatibility alias (`pip install 'lazy-tfm[tabpfn]'`
@@ -82,8 +83,9 @@ Apple GPU; {doc}`guide/hardware` states what runs there and on AMD GPUs.
 
 ## Specific backend installation notes
 
-PyPI cannot install everything three of the backends need. After installing
-their extras, `lazy setup` completes them, and is safe to run again:
+PyPI cannot install everything four of the backends need. After installing
+their extras, `lazy setup` completes TabFM, LimiX-2 and EXAONE Tabular, and is
+safe to run again:
 
 ```console
 lazy setup
@@ -126,6 +128,12 @@ lazy setup
   your own checkout instead, set `LAZY_EXAONE_SRC` to it. The code uses
   `triton` on an NVIDIA GPU where it is installed, and runs without it
   otherwise; see {doc}`models/exaone`.
+- **TabPOINT.** `lazy` downloads the creators' code on first use, after a
+  warning that states its noncommercial license. To download it ahead of time,
+  run `lazy setup tabpoint`, since `lazy setup` alone skips code under such a
+  license. `LAZY_TABPOINT_SRC` names a checkout of your own. The creators
+  approve each request for the weights, so ask for access and log in to Hugging
+  Face first; see {doc}`models/tabpoint`.
 
 ## Listing and downloading checkpoints
 
@@ -150,8 +158,8 @@ separate weights of their own, pinned with `:classifier` keys
 lists right after each version. `lazy download <name>` fetches both the
 regressor's and classifier's weights together so a compute node with no network
 can run either task; in Python, call {func}`lazy.download_checkpoint` with both
-keys if both tasks are needed. TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2
-classify with the same checkpoint file they use for regression.
+keys if both tasks are needed. TabPFN v3.5 and v3.5-fast, TabFM, LimiX-2
+and TabPOINT classify with the same checkpoint file they use for regression.
 
 ## Installation from source
 

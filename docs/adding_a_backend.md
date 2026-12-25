@@ -300,10 +300,10 @@ def _rebuild_caches(self):
 ```
 
 TabICL, Kumo Tabular, LimiX-2, Causilo and EXAONE Tabular implement both hooks.
-A backend whose handles hold no cache keeps the defaults, which pickle a handle
-whole and rebuild nothing. TabPFN's regressors still pickle their caches.
-`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds its
-caches.
+A backend whose handles hold no cache, such as TabPOINT, keeps the defaults,
+which pickle a handle whole and rebuild nothing. TabPFN's regressors still
+pickle their caches. `copy.deepcopy` goes through the same hooks, so a deep
+copy also rebuilds its caches.
 
 The base class resolves `device` into `device_` (`"cpu"`, `"cuda"`, `"cuda:<index>"` or
 `"mps"`) before the checkpoint is loaded, and sets `mixed_precision_` only on

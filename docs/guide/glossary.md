@@ -22,9 +22,9 @@ augmentation
   image. It trains nothing. See {doc}`augmentation`.
 
 backend
-  One of the seven models in lazy, reached by its registered name
-  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"`, `"causilo"` or
-  `"exaone"`) through {class}`~lazy.models.lazy_model.LazyModel`, or by its
+  One of the eight models in lazy, reached by its registered name
+  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"`, `"causilo"`,
+  `"exaone"` or `"tabpoint"`) through {class}`~lazy.models.lazy_model.LazyModel`, or by its
   class. See {doc}`interface`.
 
 bag

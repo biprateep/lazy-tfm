@@ -17,7 +17,8 @@ registry: see the "Tables of the models" section there. -->
 {class}`~lazy.models.tabfm.TabFMHistogram`,
 {class}`~lazy.models.kumo.KumoQuantile`,
 {class}`~lazy.models.causilo.CausiloQuantile`,
-{class}`~lazy.models.exaone.EXAONEQuantile`) are the same models.
+{class}`~lazy.models.exaone.EXAONEQuantile`,
+{class}`~lazy.models.tabpoint.TabPOINTQuantile`) are the same models.
 
 The table below gives what each shared parameter means, and each class page
 gives what it does on that model and the model's own parameters. We recommend
@@ -77,17 +78,17 @@ the cost of a prediction.
 The table below shows how each model provides these parameters;
 "scaffolded" means that lazy builds the feature itself.
 
-| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            | EXAONE Tabular                     |
-| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- |
-| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           | its key/value cache                | its context cache, in host memory  |
-| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              | none to switch: see its page       | Latin-square shuffles              |
-| `transforms`          | `none`, `none+original` native, the rest scaffolded | `none`, `none+original`, `quantile_uniform` native | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
-| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset | scaffolded: one member per subset  | scaffolded: one member per subset  |
-| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     | scaffolded: one member per bag     | scaffolded: one member per bag     |
-| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          | no softmax: only `"auto"`          | no softmax: only `"auto"`          |
-| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   | float16 autocast, always on CUDA   | float16, given FlashAttention      |
-| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             | scaffolded (`lazy`'s clip)         | its two-pass soft clip             |
-| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      | 1.5: 25% trimmed mean of quantiles; 1.0: mean | average of quantiles               |
+| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            | EXAONE Tabular                     | TabPOINT                           |
+| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- |
+| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           | its key/value cache                | its context cache, in host memory  | none: the network has no cache     |
+| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              | none to switch: see its page       | Latin-square shuffles              | lazy's shuffle; the network treats every order alike |
+| `transforms`          | `none`, `none+original` native, the rest scaffolded | `none`, `none+original`, `quantile_uniform` native | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
+| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset | scaffolded: one member per subset  | scaffolded: one member per subset  | scaffolded: one member per subset  |
+| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     | scaffolded: one member per bag     | scaffolded: one member per bag     | scaffolded: one member per bag     |
+| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          | no softmax: only `"auto"`          | no softmax: only `"auto"`          | no softmax: only `"auto"`          |
+| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   | float16 autocast, always on CUDA   | float16, given FlashAttention      | bfloat16 autocast                  |
+| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             | scaffolded (`lazy`'s clip)         | its two-pass soft clip             | its two-pass soft clip             |
+| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      | 1.5: 25% trimmed mean of quantiles; 1.0: mean | average of quantiles               | average of the rows' weights       |
 
 This contract is enforced: {func}`lazy.models.registry.register` refuses a
 backend that lacks any of these parameters or their shared defaults. A new
@@ -117,8 +118,8 @@ sees the rows of its bag that fall in that bin.
 
 Everything a member fits on the context is fitted on its own bag: a scaffolded
 transform, the outlier clip and the standardization of the target, along with
-each model's own preprocessing. TabICL, LimiX-2, Kumo Tabular, Causilo and
-EXAONE Tabular run each
+each model's own preprocessing. TabICL, LimiX-2, Kumo Tabular, Causilo,
+EXAONE Tabular and TabPOINT run each
 bagged member as a model of its own, and so does TabPFN, because its own row
 subsampling would standardize the target and place the buckets using the whole
 context. TabFM keeps the members of its own transforms (`none` and `power`) in
@@ -129,16 +130,15 @@ every backend.
 
 Since each member of TabPFN and LimiX-2 places its buckets from its own
 targets, their native grid under bagging is the union of every member's
-buckets, with up to `n_estimators` times as many bins as an unbagged one, so
-we recommend passing `y_grid` for a large query set. Two things are taken from
-the whole context rather than from a bag: TabFM's equal-mass bins and their
-number, so that its members answer over the same classes (a constructor grid
-whose bins TabFM takes gives every member those bins), and the range of the
-native grids of TabICL, Kumo Tabular, Causilo and EXAONE Tabular, which span
-every context target. Kumo
-Tabular's trimmed mean is also taken over every member of the ensemble, so
-that a bagged ensemble is combined in the same way as one whose members share
-the context. Each member is also seeded on its own (see
+buckets, with up to `n_estimators` times as many bins as an unbagged one, so we
+recommend passing `y_grid` for a large query set. Two things are taken from the
+whole context rather than from a bag: TabFM's equal-mass bins and their number,
+so that its members answer over the same classes (a constructor grid whose bins
+TabFM takes gives every member those bins), and the range of the native grids
+of TabICL, Kumo Tabular, Causilo, EXAONE Tabular and TabPOINT, which span every
+context target. Kumo Tabular's trimmed mean is also taken over every member of
+the ensemble, so that a bagged ensemble is combined in the same way as one
+whose members share the context. Each member is also seeded on its own (see
 {doc}`reproducibility`).
 
 ## Transforms
@@ -172,16 +172,17 @@ Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
 and its trimmed mean, which drops the highest and lowest 20% of the members at
 every quantile level; Causilo's version-specific views and 25% trimmed mean in
-1.5; and EXAONE Tabular's transforms in turn (a power transform, none, and
+1.5; EXAONE Tabular's transforms in turn (a power transform, none, and
 twice a robust scaling with a soft clip at 3; in `v1.5-fast`, that scaling
-alone) and its 4-sigma clip.
+alone) and its 4-sigma clip; and TabPOINT's four transforms in turn, which are
+Kumo Tabular's, and its 4-sigma clip.
 
-Any explicit value is all the model sees. Those extras are turned off (on
-Kumo Tabular, the members' quantiles are then averaged without the trim), and
+Any explicit value is all the model sees. Those extras are turned off (on Kumo
+Tabular, the members' quantiles are then averaged without the trim), and
 outlier clipping runs only if `outlier_threshold` asks for it, which leaves
 each model's unavoidable input handling, listed in the table below. Since
-TabICL, TabFM, Kumo Tabular and EXAONE Tabular z-score whatever they are given,
-an affine transform such as `robust` changes nothing on them.
+TabICL, TabFM, Kumo Tabular, EXAONE Tabular and TabPOINT z-score whatever they
+are given, an affine transform such as `robust` changes nothing on them.
 
 | Model   | Runs whatever the recipe                                                                                  |
 | ------- | --------------------------------------------------------------------------------------------------------- |
@@ -192,6 +193,7 @@ an affine transform such as `robust` changes nothing on them.
 | Kumo Tabular | passes missing values to the network, which embeds them; drops constant columns; z-scores, clipped at ±100; flips the sign of a random half of the columns and of the target for each member; keeps at most 500 columns; standardizes the target |
 | Causilo | passes missing values to the network, which embeds them; drops constant columns; standardizes the target; in 1.5, flips the sign of the columns and of the target per member, standardizes each column and compresses it with an arcsinh beyond ±4 |
 | EXAONE Tabular | passes missing values to the network, which embeds them; drops constant columns; adds a column of log counts for a categorical column of more than 50 categories; z-scores, clipped at ±100; flips the sign of a random half of the numerical columns and of the target for each member; keeps at most 500 columns; standardizes the target |
+| TabPOINT | passes missing values to the network, which embeds them; adds a column of log counts for a categorical column of more than 50 categories; z-scores, clipped at ±100; for each member but the first, flips the sign of a random half of the numerical columns; flips the sign of the target for every second member; standardizes the target |
 
 `"limix"` is LimiX-2's two pipelines written in the shared vocabulary,
 `("quantile_uniform+original", "power")`, and it can be used on any model. It
@@ -201,17 +203,17 @@ differs from `"auto"`.
 ## Outlier clipping
 
 `outlier_threshold` controls one clip, the two-pass soft clip that TabPFN,
-TabICL, TabFM, Kumo Tabular and EXAONE Tabular share. The bounds are placed at
-the mean plus and minus that
-many standard deviations of the context, and then recomputed without the
-values beyond the first bounds. A value past a bound is pulled back to the
-bound plus the logarithm of its magnitude, so extreme values keep their order
-but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
-own clip (4 on TabICL, TabFM, Kumo Tabular and EXAONE Tabular, 12 on TabPFN-3.5 and
-the v2, v2.5 and v3 classifiers, none on the others), and
-under an explicit recipe it means no clip. A number clips at that many
-standard deviations on every model (LimiX-2 has no clip of its own, so lazy
-applies it there), and `None` turns clipping off everywhere.
+TabICL, TabFM, Kumo Tabular, EXAONE Tabular and TabPOINT share. The bounds are
+placed at the mean plus and minus that many standard deviations of the context,
+and then recomputed without the values beyond the first bounds. A value past a
+bound is pulled back to the bound plus the logarithm of its magnitude, so
+extreme values keep their order but lose their leverage. Under
+`transforms="auto"`, `"auto"` is the model's own clip (4 on TabICL, TabFM, Kumo
+Tabular, EXAONE Tabular and TabPOINT, 12 on TabPFN-3.5 and the v2, v2.5 and v3
+classifiers, none on the others), and under an explicit recipe it means no
+clip. A number clips at that many standard deviations on every model (LimiX-2
+has no clip of its own, so lazy applies it there), and `None` turns clipping
+off everywhere.
 
 ## Input data
 
@@ -225,30 +227,29 @@ scikit-learn. The same columns in a different order are reordered, while an
 unnamed table meeting a named fit, or the reverse, is used by position with a
 warning.
 
-Missing values are marked with `NaN`; the masked entries of an astropy
-table or masked array also become `NaN`. Each model handles them in its own
-way: TabPFN and LimiX add missing-value indicators, TabICL and TabFM impute
-them inside their preprocessing, and Kumo Tabular, Causilo and EXAONE Tabular
+Missing values are marked with `NaN`; the masked entries of an astropy table or
+masked array also become `NaN`. Each model handles them in its own way: TabPFN
+and LimiX add missing-value indicators, TabICL and TabFM impute them inside
+their preprocessing, and Kumo Tabular, Causilo, EXAONE Tabular and TabPOINT
 pass them to their networks, which embed them themselves.
 
-A categorical column reaches the model as the codes of its categories, 0 to
-k - 1, where its categories are those the context holds, in the order of its
-pandas type, or sorted for a column marked another way. For a nominal
-categorical column, a missing value or a category that the context did not hold
-is read as missing. For an ordered pandas `category` column (not marked
-nominal), declared levels beyond the known ends are coded `-1` (below the
-lowest known level) or `k` (above the highest of `k` known levels), while
-interior declared levels and undeclared values stay missing. Unseen nominal
-categories, absent or undeclared ordered categories, and numeric values far
-outside the fitted context emit one combined {class}`~lazy.LazyWarning` per
-public call (see [Values outside the fitted
-context](limits.md#values-outside-the-fitted-context)). A model that encodes
-categories itself (TabPFN, Kumo Tabular, Causilo, EXAONE Tabular, LimiX-2) is
-told which columns they are; TabICL and TabFM read the codes as numbers (see
-[Categorical columns](limits.md#categorical-columns)). A column of pandas'
-ordered `category` type, such as a quality from poor to good, is not
-categorical unless marked: its codes reach every model as numbers, in the
-order of its categories.
+A categorical column reaches the model as the codes of its categories, 0 to k -
+1, where its categories are those the context holds, in the order of its pandas
+type, or sorted for a column marked another way. For a nominal categorical
+column, a missing value or a category that the context did not hold is read as
+missing. For an ordered pandas `category` column (not marked nominal), declared
+levels beyond the known ends are coded `-1` (below the lowest known level) or
+`k` (above the highest of `k` known levels), while interior declared levels and
+undeclared values stay missing. Unseen nominal categories, absent or undeclared
+ordered categories, and numeric values far outside the fitted context emit one
+combined {class}`~lazy.LazyWarning` per public call (see [Values outside the
+fitted context](limits.md#values-outside-the-fitted-context)). A model that
+encodes categories itself (TabPFN, Kumo Tabular, Causilo, EXAONE Tabular,
+TabPOINT, LimiX-2) is told which columns they are; TabICL and TabFM read the
+codes as numbers (see [Categorical columns](limits.md#categorical-columns)). A
+column of pandas' ordered `category` type, such as a quality from poor to good,
+is not categorical unless marked: its codes reach every model as numbers, in
+the order of its categories.
 
 Infinities, complex values, sparse matrices and columns that are neither
 numeric nor categorical, such as text, are rejected; a column of text goes

@@ -103,7 +103,8 @@ streaming prefill/decode path, which needs the repository build (see
 {class}`~lazy.models.PerformanceWarning`. Since TabFM fits and prefills inside
 every `predict` call, the cache serves the chunks of that call. EXAONE Tabular
 keeps its caches in the memory of the host, and copies them to the GPU layer
-by layer as it predicts.
+by layer as it predicts. TabPOINT's network has no cache, so every chunk of
+queries processes the context again.
 
 ## Bagging
 
@@ -183,16 +184,15 @@ needs the least.
 
 Every model chooses its device when it is fitted, and `device="auto"` selects
 CUDA if it is available, then an Apple silicon GPU, and the CPU otherwise (see
-{doc}`../installation`).
-Most of the models need a GPU to be practical. TabPFN refuses large CPU
-contexts (see [Context and feature limits](limits.md#context-and-feature-limits))
-unless `ignore_pretraining_limits=True` or a `bag_size` keeps every bag within
-that limit, and `lazy` warns at `fit` when it finds no GPU for TabPFN-3.5.
-TabICLv2 fits on 1,000 rows and predicts 1,000 in 7 s on a CPU (in the table above),
-and Kumo Tabular Small (`version="v1-small"`, 28 M parameters) is small
-enough for a CPU, while LimiX-2, TabFM, EXAONE Tabular and Kumo Tabular's
-Medium and Large need a GPU.
-{doc}`choosing` describes which model to use on each.
+{doc}`../installation`). Most of the models need a GPU to be practical. TabPFN
+refuses large CPU contexts (see [Context and feature
+limits](limits.md#context-and-feature-limits)) unless
+`ignore_pretraining_limits=True` or a `bag_size` keeps every bag within that
+limit, and `lazy` warns at `fit` when it finds no GPU for TabPFN-3.5. TabICLv2
+fits on 1,000 rows and predicts 1,000 in 7 s on a CPU (in the table above), and
+Kumo Tabular Small (`version="v1-small"`, 28 M parameters) is small enough for
+a CPU, while LimiX-2, TabFM, EXAONE Tabular, TabPOINT and Kumo Tabular's Medium
+and Large need a GPU. {doc}`choosing` describes which model to use on each.
 
 ## Measurement setup
 
