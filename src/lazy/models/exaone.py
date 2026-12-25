@@ -188,9 +188,6 @@ class EXAONEQuantile(
     # clipped columns and are not the uniform transforms of those names;
     # lazy applies those names itself.
     native_transforms = {"none": "identity"}
-    # None: the recipe depends on the version, so _member_transforms picks
-    # each auto member's transform by its index.
-    auto_tokens = None
     supports_native_bagging = False
     member_combination = "quantile_average"
     kv_cache_modes = (True, False)
@@ -338,7 +335,6 @@ class EXAONEQuantile(
         return _exaone_engine.Context(
             X=X,
             y=y,
-            classifies=self._classifies(),
             categorical=self._categorical_columns(group),
             transforms=group.native_transforms
             or tuple(cycle[m.index % len(cycle)] for m in group.members),
@@ -372,15 +368,11 @@ class EXAONEQuantile(
     # -- the network and its caches ------------------------------------------
 
     def _network_loader(self) -> tuple[str, Callable[..., Any]]:
-        """The network's precision and task, and its loader."""
-        task = ":classification" if self._classifies() else ""
-        return self._precision() + task, _exaone_engine.Engine
-
-    def _precision(self) -> str:
-        """The type the network computes in."""
-        if self.mixed_precision_:
-            return self.mixed_precision_dtype
-        return "float32"
+        """The network's precision and its loader."""
+        precision = (
+            self.mixed_precision_dtype if self.mixed_precision_ else "float32"
+        )
+        return precision, _exaone_engine.Engine
 
     def _read_network(
         self, load: Callable[..., Any], checkpoint: pathlib.Path
@@ -438,18 +430,9 @@ class EXAONEQuantile(
         return {
             **super()._recipe(),
             "exaone": {
-                "precision": self._precision(),
                 **extra,
                 "groups": [handle.provenance() for handle in self.handles_],
             },
-        }
-
-    def _relocated_provenance(self) -> dict[str, Any]:
-        return {
-            "exaone": {
-                **self.provenance_["exaone"],
-                "precision": self._precision(),
-            }
         }
 
 

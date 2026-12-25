@@ -301,9 +301,7 @@ def test_a_gpu_without_flash_attention_runs_in_float32(
             model.fit(X, y)
     assert model.mixed_precision_ is flash
     assert model._network().mixed_precision is flash
-    assert model.provenance_["exaone"]["precision"] == (
-        "float16" if flash else "float32"
-    )
+    assert model.provenance_["mixed_precision"] is flash
 
 
 def test_float32_on_a_gpu_asks_nothing_of_flash_attention(

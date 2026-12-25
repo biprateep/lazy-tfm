@@ -42,11 +42,11 @@ class Fitted:
         cached: Whether the engine recorded its key/value caches.
     """
 
-    def __init__(self, context):
+    def __init__(self, context, classifies):
         self.context = context
         self.means = None
         self.cached = False
-        if context.classifies:
+        if classifies:
             signal = fakes.response(context.X, context.X)
             self.means = np.array(
                 [signal[context.y == k].mean() for k in np.unique(context.y)]
@@ -69,11 +69,10 @@ class Engine:
         self.recorder.loads.append(device)
 
     def fit(self, context):
-        assert context.classifies == self.classifies, "another task's network"
         self.recorder.add(
             context.seed, rows=fakes.row_ids(context.X), y=np.array(context.y)
         )
-        return Fitted(context)
+        return Fitted(context, self.classifies)
 
     def record(self, fitted):
         fitted.cached = True

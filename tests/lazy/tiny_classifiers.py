@@ -451,14 +451,13 @@ def install_exaone(monkeypatch, folder):
     return paths
 
 
-def upstream_exaone(monkeypatch, engine, *, seed, members=4):
+def upstream_exaone(monkeypatch, engine, *, seed):
     """EXAONE Tabular's own ensemble, its Base preset, on a CPU.
 
     Args:
         monkeypatch: The test's ``monkeypatch`` fixture.
         engine: The ``_exaone_engine.Engine`` whose network it runs.
         seed: The seed of the members' draws.
-        members: How many members, a multiple of 4.
 
     Returns:
         An unfitted ``EnsemblePredictor`` of one group: ``fit(X, y,
@@ -474,12 +473,12 @@ def upstream_exaone(monkeypatch, engine, *, seed, members=4):
         bundle,
         "cpu",
         upstream.predictor.PredictorConfig(
-            seed=seed, members=members, high_precision=True
+            seed=seed, members=4, high_precision=True
         ),
         n_groups=1,
     )
     for group in predictor.groups:
-        _exaone_engine._plan_for_a_cpu(group, bundle)
+        _exaone_engine._plan_for_a_cpu(group)
     return predictor
 
 

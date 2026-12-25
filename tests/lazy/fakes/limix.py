@@ -228,7 +228,6 @@ def _decode(network, member, cache, queries, **kwargs):
 
 
 _SOURCE = types.SimpleNamespace(
-    loading=types.ModuleType("limix_fake"),
     source=_pinned_source.Source(
         "LimiX", fakes.FAKES_DIR, "0" * 40, "tests/lazy/fakes"
     ),

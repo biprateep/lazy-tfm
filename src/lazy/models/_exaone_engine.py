@@ -79,7 +79,6 @@ class Context:
             A categorical column holds the codes 0, 1, ... of its categories.
         y: The standardized targets, or the codes 0, 1, ... of the classes,
             shape (n_rows,).
-        classifies: Whether ``y`` holds classes.
         categorical: Which columns are categorical, shape (n_columns,).
         transforms: Each member's transform of the columns, by the name of
             upstream's option: ``"identity"``, ``"power"`` or ``"robust"``.
@@ -96,7 +95,6 @@ class Context:
 
     X: _typing.FloatArray
     y: _typing.FloatArray | _typing.IntArray
-    classifies: bool
     categorical: npt.NDArray[np.bool_]
     transforms: tuple[str, ...]
     outlier_threshold: float | None
@@ -142,9 +140,9 @@ class Engine:
         # Never fitted: it holds the network for upstream's loop.
         self._owner = exaone.predictor.Predictor(bundle, device, config)
         if bundle.device.type == "cpu":
-            _plan_for_a_cpu(self._owner, bundle)
+            _plan_for_a_cpu(self._owner)
         elif not _device.has_dedicated_memory(bundle.device):
-            _plan_for_shared_memory(self._owner, bundle.device)
+            _plan_for_shared_memory(self._owner)
 
     def fit(self, context: Context) -> Any:
         """Fits upstream's preprocessing of every member on a context.
@@ -254,7 +252,7 @@ def _read_weights(checkpoint: pathlib.Path, classifies: bool) -> Any:
     )
 
 
-def _plan_for_a_cpu(owner: Any, bundle: Any) -> None:
+def _plan_for_a_cpu(owner: Any) -> None:
     """Readies upstream's predictor for a CPU.
 
     Upstream plans a pass for the memory and the multiprocessors of a CUDA
@@ -262,7 +260,6 @@ def _plan_for_a_cpu(owner: Any, bundle: Any) -> None:
 
     Args:
         owner: Upstream's predictor.
-        bundle: Its weights.
     """
     exaone = _exaone_source.SOURCE.load()
     budget = exaone.budget
@@ -270,13 +267,13 @@ def _plan_for_a_cpu(owner: Any, bundle: Any) -> None:
         sys.maxsize, lambda: budget.Reading(budget.host_free_bytes(), 0, 0)
     )
     owner._runner = exaone.runner.PassRunner(  # noqa: SLF001 - pinned.
-        bundle,
+        owner.bundle,
         hardware=exaone.common.HardwareFacts(1, 0),
         work_tile_bytes=_HOST_TILE_BYTES,
     )
 
 
-def _plan_for_shared_memory(owner: Any, device: Any) -> None:
+def _plan_for_shared_memory(owner: Any) -> None:
     """Has upstream plan for all the memory that an integrated GPU can take.
 
     Upstream reads CUDA's figure, which leaves out the memory that the system
@@ -284,8 +281,8 @@ def _plan_for_shared_memory(owner: Any, device: Any) -> None:
 
     Args:
         owner: Upstream's predictor.
-        device: Its device, a ``torch.device``.
     """
+    device = owner._device  # noqa: SLF001 - pinned.
     budget = owner._live_budget()  # noqa: SLF001 - pinned.
     read = budget._source  # noqa: SLF001 - pinned.
 
@@ -315,7 +312,8 @@ def _fit(owner: Any, context: Context) -> Any:
     device = owner._device  # noqa: SLF001 - pinned.
     n_rows, n_columns = context.X.shape
     n_members = len(context.transforms)
-    if context.classifies:
+    classifies = not owner.is_regression
+    if classifies:
         classes = np.arange(int(context.y.max()) + 1)
         labels = torch.from_numpy(context.y.astype(np.int32))
         target = exaone.table.EncodedLabels(classes, labels.to(device))
@@ -334,7 +332,7 @@ def _fit(owner: Any, context: Context) -> Any:
     generator = torch.Generator().manual_seed(context.seed)
     signs = (
         []
-        if context.classifies
+        if classifies
         else exaone.regression.draw_signs(
             n_members, generator.device, generator
         )
@@ -363,7 +361,7 @@ def _fit(owner: Any, context: Context) -> Any:
         )
     if not context.feature_shuffle:
         views = _in_table_order(steps, views)
-    if not context.classifies:
+    if not classifies:
         views = [
             view._replace(labels=view.labels * sign)
             for view, sign in zip(views, signs, strict=True)
@@ -384,7 +382,7 @@ def _fit(owner: Any, context: Context) -> Any:
         # Each member's error-correcting code, for more than 10 classes.
         tables=[
             exaone.codes.draw_table(len(classes), generator.device, generator)
-            if context.classifies
+            if classifies
             else None
             for _ in range(n_members)
         ],

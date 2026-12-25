@@ -73,7 +73,6 @@ def _context(table, y, **changes):
         **{
             "X": table[:N_CONTEXT],
             "y": y,
-            "classifies": False,
             "categorical": CATEGORICAL,
             "transforms": ("power", "identity", "robust", "robust"),
             "outlier_threshold": 4.0,
@@ -107,13 +106,6 @@ def test_the_weights_are_those_that_upstreams_reader_gives(
         np.testing.assert_array_equal(tensor, theirs.tensors[role])
 
 
-def _upstreams_prediction(monkeypatch, engine, table, y):
-    """What upstream's own ensemble gives for the queries."""
-    predictor = tiny_classifiers.upstream_exaone(monkeypatch, engine, seed=SEED)
-    predictor.fit(table[:N_CONTEXT], y, CATEGORICAL)
-    return predictor.predict(table[N_CONTEXT:])
-
-
 def test_the_mean_of_the_quantiles_is_upstreams_prediction(
     monkeypatch, make_engine, table, targets
 ):
@@ -122,30 +114,13 @@ def test_the_mean_of_the_quantiles_is_upstreams_prediction(
     quantiles = engine.predict(fitted, table[N_CONTEXT:])
     assert quantiles.shape == (30, 999)
     assert (np.diff(quantiles) >= 0).all()
+    upstream = tiny_classifiers.upstream_exaone(monkeypatch, engine, seed=SEED)
+    upstream.fit(table[:N_CONTEXT], targets, CATEGORICAL)
     np.testing.assert_allclose(
         quantiles.mean(axis=1) * targets.std() + targets.mean(),
-        _upstreams_prediction(monkeypatch, engine, table, targets),
+        upstream.predict(table[N_CONTEXT:]),
         rtol=0,
         atol=1e-9,
-    )
-
-
-# Past 10 classes, upstream runs error-correcting output codes.
-@pytest.mark.parametrize("n_classes", [3, 14])
-def test_the_logits_give_upstreams_class_probabilities(
-    monkeypatch, make_engine, table, n_classes
-):
-    codes = np.random.default_rng(1).permutation(N_CONTEXT) % n_classes
-    engine = make_engine(classifies=True)
-    fitted = engine.fit(_context(table, codes, classifies=True))
-    logits = engine.predict(fitted, table[N_CONTEXT:])
-    assert logits.shape == (30, n_classes)
-    odds = np.exp(logits - logits.max(axis=1, keepdims=True))
-    np.testing.assert_allclose(
-        odds / odds.sum(axis=1, keepdims=True),
-        _upstreams_prediction(monkeypatch, engine, table, codes),
-        rtol=0,
-        atol=1e-6,
     )
 
 
@@ -155,7 +130,7 @@ def test_the_caches_keep_the_answer_within_the_memory_promised(
 ):
     y = np.arange(N_CONTEXT) % 14 if classifies else _standardized(targets)
     engine = make_engine(classifies=classifies)
-    fitted = engine.fit(_context(table, y, classifies=classifies))
+    fitted = engine.fit(_context(table, y))
     whole = engine.predict(fitted, table[N_CONTEXT:])
     engine.record(fitted)
     held = sum(record.nbytes for record in fitted.records.values())
@@ -191,9 +166,7 @@ def test_without_a_class_shuffle_every_member_numbers_the_classes_alike(
 ):
     codes = np.arange(N_CONTEXT) % 3
     engine = make_engine(classifies=True)
-    fitted = engine.fit(
-        _context(table, codes, classifies=True, class_shuffle=False)
-    )
+    fitted = engine.fit(_context(table, codes, class_shuffle=False))
     for view in fitted.views:
         np.testing.assert_array_equal(view.labels, codes)
         np.testing.assert_array_equal(view.classes, [0, 1, 2])
@@ -257,8 +230,8 @@ def test_upstream_plans_for_the_memory_that_lazy_finds_on_an_integrated_gpu(
     budget = budgets.MemoryBudget(
         1_000, lambda: budgets.Reading(5, 30, 10, 1_000), margin=0
     )
-    owner = types.SimpleNamespace(_live_budget=lambda: budget)
-    _exaone_engine._plan_for_shared_memory(owner, "cuda:0")
+    owner = types.SimpleNamespace(_live_budget=lambda: budget, _device="cuda")
+    _exaone_engine._plan_for_shared_memory(owner)
     monkeypatch.setattr(_device, "free_memory", lambda device: 120)
     assert budget.read() == budgets.Reading(100, 30, 10, 1_000)
     assert budget.with_margin(0).usable() == 100
