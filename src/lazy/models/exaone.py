@@ -437,12 +437,7 @@ class EXAONEQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         extra = (
-            {
-                "ecoc": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                )
-            }
+            {"ecoc": self._uses_upstream_extension()}
             if self._classifies()
             else {}
         )

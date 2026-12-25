@@ -970,11 +970,7 @@ class TabICLQuantile(
         )
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
-        if (
-            self._classifies()
-            and self.n_classes_ > self.max_classes[self.version]
-            and not self._uses_lazy_ecoc()
-        ):
+        if self._uses_upstream_extension():
             raise NotImplementedError(
                 "TabICL hierarchical classification (more than "
                 f"{self.max_classes[self.version]} classes) has no "
@@ -1179,10 +1175,7 @@ class TabICLQuantile(
                 **_CLASS_RECIPES[self.version],
                 "class_shuffle_method": self._class_shuffle_method(),
                 "softmax_temperature": self._temperature(),
-                "hierarchical": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                ),
+                "hierarchical": self._uses_upstream_extension(),
             }
         return {
             **super()._recipe(),

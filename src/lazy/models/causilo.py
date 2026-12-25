@@ -454,11 +454,7 @@ class CausiloQuantile(
         )
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
-        if (
-            self._classifies()
-            and self.n_classes_ > self.max_classes[self.version]
-            and not self._uses_lazy_ecoc()
-        ):
+        if self._uses_upstream_extension():
             raise NotImplementedError(
                 "Causilo upstream ECOC (more than "
                 f"{self.max_classes[self.version]} classes) exposes no logits "
@@ -712,12 +708,7 @@ class CausiloQuantile(
     def _recipe(self) -> dict[str, Any]:
         recipe = self._pinned_recipe(self.version)
         extra = (
-            {
-                "ecoc": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                )
-            }
+            {"ecoc": self._uses_upstream_extension()}
             if self._classifies()
             else {}
         )

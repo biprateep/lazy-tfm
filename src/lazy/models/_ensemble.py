@@ -1862,12 +1862,20 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             supported.append("classification")
         return tuple(supported)
 
-    def _uses_lazy_ecoc(self) -> bool:
-        """Whether this classification fit runs lazy's opt-in ECOC."""
-        if not self._classifies() or self.class_extension != "ecoc":
+    def _exceeds_max_classes(self) -> bool:
+        """Whether this fit has more classes than the model's head takes."""
+        if not self._classifies():
             return False
         limit = self.max_classes.get(self.version)
         return limit is not None and self.n_classes_ > limit
+
+    def _uses_lazy_ecoc(self) -> bool:
+        """Whether lazy's opt-in ECOC takes this fit past ``max_classes``."""
+        return self._exceeds_max_classes() and self.class_extension == "ecoc"
+
+    def _uses_upstream_extension(self) -> bool:
+        """Whether upstream's package takes this fit past ``max_classes``."""
+        return self._exceeds_max_classes() and self.class_extension != "ecoc"
 
     def _group_n_classes(self) -> int:
         """Class count seen by each native group (``limit`` under ECOC)."""
