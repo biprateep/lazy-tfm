@@ -7,12 +7,14 @@ need EXAONE Tabular's source and torch, but neither weights nor a GPU.
 """
 
 import os
+import types
 
 import numpy as np
 import pytest
 import sources
 import tiny_classifiers
 
+from lazy.models import _device
 from lazy.models import _exaone_engine
 from lazy.models import _exaone_source
 
@@ -245,3 +247,21 @@ def test_a_category_the_context_lacks_is_a_missing_one(
     between, past, missing = engine.predict(fitted, queries)
     np.testing.assert_allclose(between, missing, rtol=0, atol=1e-5)
     np.testing.assert_allclose(past, missing, rtol=0, atol=1e-5)
+
+
+def test_upstream_plans_for_the_memory_that_lazy_finds_on_an_integrated_gpu(
+    monkeypatch,
+):
+    budgets = _exaone_source.SOURCE.load().budget
+    # Of 30 bytes that PyTorch holds, 20 are unused.
+    budget = budgets.MemoryBudget(
+        1_000, lambda: budgets.Reading(5, 30, 10, 1_000), margin=0
+    )
+    owner = types.SimpleNamespace(_live_budget=lambda: budget)
+    _exaone_engine._plan_for_shared_memory(owner, "cuda:0")
+    monkeypatch.setattr(_device, "free_memory", lambda device: 120)
+    assert budget.read() == budgets.Reading(100, 30, 10, 1_000)
+    assert budget.with_margin(0).usable() == 100
+    # Never less than upstream's own figure.
+    monkeypatch.setattr(_device, "free_memory", lambda device: 22)
+    assert budget.read().free == 5

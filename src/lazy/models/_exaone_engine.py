@@ -10,7 +10,7 @@ upstream's preprocessing, and :meth:`Engine.predict` runs upstream's loop
 over the queries, which splits the queries and the members to fit the GPU's
 memory, up to the point where it would reduce the quantiles to their mean.
 
-Five things differ from upstream:
+Six things differ from upstream:
 
 * A fit draws its shuffles and sign flips on a CPU generator, so they are the
   same on every device. The draws come in upstream's order.
@@ -20,6 +20,9 @@ Five things differ from upstream:
   slightly out of order. Sorting keeps their mean, upstream's prediction.
 * On a CPU, which upstream does not support, the queries run in one piece and
   the members one at a time, in float32.
+* On a GPU that shares the system's memory, a pass may also take the memory
+  that holds copies of files, which the system gives up. Upstream refuses a
+  pass that does not fit beside them.
 * lazy reads the checkpoint file and hands its bytes to upstream's parser.
   Upstream's reader makes system calls that Windows lacks, and hashes the
   file, which the pinned revision makes needless.
@@ -51,6 +54,7 @@ import numpy as np
 import numpy.typing as npt
 
 from lazy import _typing
+from lazy.models import _device
 from lazy.models import _exaone_source
 from lazy.models import _locks
 
@@ -139,6 +143,8 @@ class Engine:
         self._owner = exaone.predictor.Predictor(bundle, device, config)
         if bundle.device.type == "cpu":
             _plan_for_a_cpu(self._owner, bundle)
+        elif not _device.has_dedicated_memory(bundle.device):
+            _plan_for_shared_memory(self._owner, bundle.device)
 
     def fit(self, context: Context) -> Any:
         """Fits upstream's preprocessing of every member on a context.
@@ -268,6 +274,30 @@ def _plan_for_a_cpu(owner: Any, bundle: Any) -> None:
         hardware=exaone.common.HardwareFacts(1, 0),
         work_tile_bytes=_HOST_TILE_BYTES,
     )
+
+
+def _plan_for_shared_memory(owner: Any, device: Any) -> None:
+    """Has upstream plan for all the memory that an integrated GPU can take.
+
+    Upstream reads CUDA's figure, which leaves out the memory that the system
+    would give up, and refuses a pass that does not fit in it.
+
+    Args:
+        owner: Upstream's predictor.
+        device: Its device, a ``torch.device``.
+    """
+    budget = owner._live_budget()  # noqa: SLF001 - pinned.
+    read = budget._source  # noqa: SLF001 - pinned.
+
+    def read_shared() -> Any:
+        """Upstream's reading, with lazy's figure of the free memory."""
+        seen = read()
+        # lazy counts what PyTorch holds unused; upstream adds it itself.
+        unused = seen.reserved - seen.used
+        free = max(seen.free, (_device.free_memory(device) or 0) - unused)
+        return type(seen)(free, seen.reserved, seen.used, seen.limit)
+
+    budget._source = read_shared  # noqa: SLF001 - pinned.
 
 
 def _describe(owner: Any, fitted: Any) -> None:
