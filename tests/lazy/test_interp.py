@@ -1243,6 +1243,12 @@ def test_a_group_takes_the_sum_of_its_columns_gradients(differentiable):
     )
 
 
+class _NoVersionWithAPass(standins.HistogramStandIn):
+    """A backend that says that none of its versions has a pass."""
+
+    differentiable_versions = ()
+
+
 @pytest.mark.parametrize(
     ("model", "message", "needs_torch"),
     [
@@ -1259,8 +1265,13 @@ def test_a_group_takes_the_sum_of_its_columns_gradients(differentiable):
             "'gradient': .*no differentiable forward pass",
             True,
         ),
+        (
+            _NoVersionWithAPass(n_estimators=2, progress=False),
+            "'gradient': .*no differentiable forward pass$",
+            True,
+        ),
     ],
-    ids=["no-pass", "transformed", "no-forward"],
+    ids=["no-pass", "transformed", "no-forward", "no-version"],
 )
 def test_a_model_without_a_differentiable_pass_is_refused(
     data, model, message, needs_torch

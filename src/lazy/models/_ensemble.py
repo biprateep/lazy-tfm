@@ -401,8 +401,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             :func:`lazy.models._differentiable.smoothed_ranks` is in
             effect, and computes them exactly otherwise.
         differentiable_versions: The versions that have a differentiable
-            forward pass, or None for every version. The pass of any other
-            version raises NotImplementedError before it runs.
+            forward pass, or None for every version; empty for a backend
+            without one. The pass of any other version raises
+            NotImplementedError before it runs.
         differentiable_missing: Whether ``_forward_group`` reads a
             missing value, ``NaN``, as ``predict`` reads it, with a
             gradient of 0 in it. If not, ``_differentiable_density``
@@ -1224,9 +1225,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
         versions = self.differentiable_versions
         if versions is not None and self.version not in versions:
+            others = ", ".join(versions)
             raise NotImplementedError(
                 f"{self.display_name} {self.version} has no differentiable "
-                f"forward pass; its versions with one: {', '.join(versions)}"
+                "forward pass"
+                + (f"; its versions with one: {others}" if others else "")
             )
         if self._classifies() and "classification" not in diff_tasks:
             raise NotImplementedError(
