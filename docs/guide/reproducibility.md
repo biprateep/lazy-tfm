@@ -115,7 +115,9 @@ GPU, and every model computes in float32 on a CPU.
 On one machine, the same inputs, settings and seed give the same densities to
 the bit, run after run. On a GPU, TabICL's answer does not depend on what
 other processes hold, as long as the memory its plan counts on is actually
-free at each stage (see {doc}`../models/tabicl`). On another machine they can differ, because the
+free at each stage (see {doc}`../models/tabicl`). EXAONE Tabular splits the
+queries by the memory that is free, so in float16 its answers can change by
+rounding when another process takes memory (see {doc}`../models/exaone`). On another machine they can differ, because the
 processor and the libraries' code paths round differently. For most backends
 this is float rounding; for any backend in bfloat16, it is a few percent of a
 density's peak:

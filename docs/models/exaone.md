@@ -140,7 +140,9 @@ per row and member for 12 columns, 0.26 MB for 100 and 0.90 MB for 500, and
 twice as much in float32. Recording them needs two to three times their size, by
 the estimate of the creators' code. When that is more than 80% of the free
 memory, lazy keeps the cache of no member, warns, and processes the context
-again for every chunk of queries.
+again for every chunk of queries. A larger `chunk_size` then processes it fewer
+times. The creators' code splits each chunk further to fit the free memory of
+the GPU, so a small GPU does not need a smaller `chunk_size`.
 
 When the context has more than 100,000 rows, the package gives each member
 100,000 of them at random, without a warning. lazy gives every member all the
@@ -154,7 +156,9 @@ give each difference as a fraction of a row's 5% to 95% range. The cached and
 uncached quantiles were the same to the bit on the CPU and on the GPU in
 float16, and differed by up to $4.6\times 10^{-6}$ on the GPU in float32. A
 query predicted on its own differed from the same query among the 50 by up to
-$5.1\times 10^{-6}$ in float32, and by up to $5.4\times 10^{-3}$ in float16. At
+$5.1\times 10^{-6}$ in float32, and by up to $5.4\times 10^{-3}$ in float16. An
+answer in float16 can therefore change when another program takes memory on the
+GPU, because the creators' code then splits the queries differently. At
 the 5%, 50% and 95% quantiles, the CPU and the GPU differed by up to
 $2.8\times 10^{-6}$ in float32, while the seeds 0 and 1 differed by up to 0.04.
 
