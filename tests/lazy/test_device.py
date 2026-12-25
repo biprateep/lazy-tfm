@@ -226,6 +226,9 @@ def test_free_memory_on_an_integrated_gpu_counts_what_the_system_gives_up(
     )
     monkeypatch.setattr(_device, "_available_memory", lambda: 70)
     assert _device.free_memory("cuda:0") == 25
+    # A GPU whose properties do not say may have memory of its own.
+    _props(monkeypatch)
+    assert _device.free_memory("cuda:0") == 25
     _props(monkeypatch, is_integrated=True)
     assert _device.free_memory("cuda:0") == 75
 

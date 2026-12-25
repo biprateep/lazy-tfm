@@ -256,12 +256,25 @@ def has_dedicated_memory(device: object) -> bool:
     """
     if str(device).split(":", 1)[0] != "cuda":
         return False
+    return _is_integrated(device) is False
+
+
+def _is_integrated(device: object) -> bool | None:
+    """Whether a CUDA GPU shares the system's memory.
+
+    Args:
+        device: A CUDA device, or its string form, such as ``"cuda:0"``.
+
+    Returns:
+        What the GPU's properties say, or None when they do not say.
+    """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     gpu = torch.device(str(device))
     index = torch.cuda.current_device() if gpu.index is None else gpu.index
     properties = torch.cuda.get_device_properties(index)
-    return not getattr(properties, "is_integrated", True)
+    integrated = getattr(properties, "is_integrated", None)
+    return None if integrated is None else bool(integrated)
 
 
 def has_flash_attention(device: object) -> bool:
@@ -325,7 +338,7 @@ def _cuda_memory(gpu: Any) -> _CudaMemory:
         fraction = torch.cuda.get_per_process_memory_fraction(gpu.index)
         reserved = torch.cuda.memory_reserved(gpu.index)
         allocated = torch.cuda.memory_allocated(gpu.index)
-    if not has_dedicated_memory(gpu):
+    if _is_integrated(gpu):
         free = max(free, _available_memory())
     return _CudaMemory(
         free=int(free),
@@ -356,7 +369,8 @@ def _available_memory() -> int:
 
     Linux fills unused memory with copies of files, and gives it up when a
     process asks for it, on an integrated GPU too. CUDA counts that memory
-    as taken.
+    as taken. The limit of a control group is not minded, since NVIDIA's
+    driver does not charge a GPU's allocations to it.
 
     Returns:
         What ``/proc/meminfo`` calls available, or 0 without that file.
