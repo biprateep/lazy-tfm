@@ -73,7 +73,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _kumo_draws
 from lazy.models import _locks
 from lazy.models import _members
@@ -385,14 +384,6 @@ class KumoQuantile(
                 "steps differ; pip install 'lazy-tfm[kumo]' to upgrade it"
             )
         return sdm
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier's weights are a file of its own per size.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
 
     def _check_backend_params(self) -> None:
         # The trim is part of Kumo's regression recipe, so it follows

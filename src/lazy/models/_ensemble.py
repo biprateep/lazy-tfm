@@ -1373,8 +1373,19 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             self.provenance_ = {**self.provenance_, **source.provenance()}
 
     def _checkpoint_spec(self) -> _hub.Checkpoint:
-        """The pinned checkpoint of this backend and version."""
-        return _hub.get_checkpoint(self.backend or "", self.version)
+        """The pinned checkpoint of this backend, version and task.
+
+        A classifier whose weights are a file of their own is pinned beside
+        the version, as ``"<version>:classifier"``.
+        """
+        backend = self.backend or ""
+        classifier = f"{self.version}:classifier"
+        if (
+            self._classifies()
+            and f"{backend}:{classifier}" in _hub.tables(backend)[0]
+        ):
+            return _hub.get_checkpoint(backend, classifier)
+        return _hub.get_checkpoint(backend, self.version)
 
     def _progress_postfix(
         self, dist: distributions.Distribution

@@ -81,7 +81,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -307,14 +306,6 @@ class CausiloQuantile(
 
     def _after_fit(self) -> None:
         self.n_quantiles_ = _N_QUANTILES
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier has a snapshot of its own beside the regressor.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
 
     def _fit_class_group(
         self,

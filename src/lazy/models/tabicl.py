@@ -67,7 +67,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -435,14 +434,6 @@ class TabICLQuantile(
     def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
         super()._fit_classes(X, y)
         self._expose_regressor()
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier's weights are a file of their own.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
 
     def _has_softmax(self) -> bool:
         return self._classifies()

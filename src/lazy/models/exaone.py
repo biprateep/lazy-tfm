@@ -53,7 +53,6 @@ from lazy.models import _device
 from lazy.models import _ensemble
 from lazy.models import _exaone_engine
 from lazy.models import _exaone_source
-from lazy.models import _hub
 from lazy.models import _members
 from lazy.models import _progress
 from lazy.models import _quantile_head
@@ -264,14 +263,6 @@ class EXAONEQuantile(
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
         self.class_extension = class_extension
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier's weights are a file of its own per version.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
 
     def _device_problem(self, device: str) -> str | None:
         if device == "mps":

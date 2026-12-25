@@ -77,7 +77,6 @@ from lazy.models import _bucket_head
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _members
 from lazy.models import _progress
 
@@ -820,16 +819,6 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     def _auto_outlier_threshold(self) -> float | None:
         value = self._active_recipe()[self.outlier_threshold_key]
         return None if value is None else float(value)
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # Versions before v3.5 hold their classification weights in a
-        # separate checkpoint; v3.5 and v3.5-fast carry both heads in one.
-        spec = super()._checkpoint_spec()
-        if self._classifies() and spec.task == "regression":
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return spec
 
     def _has_class_head(self) -> bool:
         # Only the versions whose classifier lazy pins classify.
