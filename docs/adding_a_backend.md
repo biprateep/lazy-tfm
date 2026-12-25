@@ -440,8 +440,9 @@ A backend without the two class hooks refuses classes with
 
 Implementing `_forward_class_group`
 to return a {class}`~lazy.models._differentiable.TorchCategorical` enables
-gradient attributions and adaptive reducer training for classifiers;
-{mod}`lazy.testing` checks class predictions and gradients via
+gradient attributions and adaptive reducer training for classifiers.
+`_all_class_categorical` makes one from the logits of the classes the context
+holds. {mod}`lazy.testing` checks class predictions and gradients via
 `the_class_gradient_pass_matches_predict`, and verifies that a single-class
 context loads no weights.
 
