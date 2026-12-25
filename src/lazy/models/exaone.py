@@ -194,6 +194,11 @@ class EXAONEQuantile(
     supports_native_bagging = False
     member_combination = "quantile_average"
     kv_cache_modes = (True, False)
+    # Float rounding: the cached rows batch differently. On an Arm and an AMD
+    # CPU the checks' densities agree to 1e-5; on Intel Xeon and Windows
+    # runners up to 11 of 8,000 differed, by at most 6.1e-5 relatively and
+    # 3.3e-5 of the peak.
+    kv_cache_rtol = 1e-4
     has_softmax = False
     native_outlier_clipping = True
     native_categorical = True

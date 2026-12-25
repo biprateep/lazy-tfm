@@ -33,8 +33,9 @@ that falls short of this.
 
 `kv_cache_rtol` (default `1e-5`) sets how closely
 cached and uncached outputs agree on a CPU in conformance checks (`1e-4` for
-TabPFN, TabICL, TabFM, LimiX-2 and Causilo; `1e-3` for Kumo Tabular); under
-mixed precision on a GPU they agree to that precision's rounding instead.
+TabPFN, TabICL, TabFM, LimiX-2, Causilo and EXAONE Tabular; `1e-3` for Kumo
+Tabular); under mixed precision on a GPU they agree to that precision's
+rounding instead.
 
 The backend also names its upstream package and pins its recipe as class
 attributes. `upstream_package` is the package that `_import_backend` imports,
