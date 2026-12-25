@@ -359,9 +359,10 @@ class Checkpoint:
             return _GatedError(
                 f"The {name} weights are gated on Hugging Face, and this "
                 f"machine has no access to them. To get it, accept their "
-                f"license at {page} while logged in to Hugging Face, then "
-                "log in here with `hf auth login`, or set the environment "
-                "variable HF_TOKEN to a token of that account."
+                f"license at {page} while logged in to Hugging Face; some "
+                "owners then approve each request by hand. Once you have "
+                "access, log in here with `hf auth login`, or set the "
+                "environment variable HF_TOKEN to a token of that account."
             )
         return _GatedError(
             f"Hugging Face denied access to the {name} weights. Accept their "
