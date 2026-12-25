@@ -3,8 +3,8 @@
 """Small seeded classifier networks for upstream parity tests without downloads.
 
 Upstream's own code runs on them, so tests need each backend's optional
-package and torch (and the source of LimiX and of EXAONE Tabular for theirs)
-but no hub weights.
+package and torch (and the source of LimiX, EXAONE Tabular and TabPOINT for
+theirs) but no hub weights.
 """
 
 import functools
@@ -15,6 +15,7 @@ import re
 import fakes.causilo
 import numpy as np
 import pytest
+from sklearn import base as sklearn_base
 import sources
 
 from lazy.models import _exaone_engine
@@ -23,6 +24,7 @@ from lazy.models import _hub
 from lazy.models import _kumo_draws
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
+from lazy.models import _tabpoint_source
 from lazy.models import _weights
 from lazy.models import causilo
 from lazy.models import kumo
@@ -480,6 +482,118 @@ def upstream_exaone(monkeypatch, engine, *, seed):
     for group in predictor.groups:
         _exaone_engine._plan_for_a_cpu(group)
     return predictor
+
+
+_TABPOINT = {
+    "arm": "mask",
+    "backbone": "dual",
+    "size": None,
+    "width": 32,
+    "layers": 8,
+    "heads": 4,
+    "ff": 2,
+    "metric_dim": 16,
+    "metric_hidden": 32,
+    "noise_dim": 16,
+    "support": "context",
+    "loop": 4,
+    "length_scale": True,
+    "query_gate": True,
+    "point_logn": 1024.0,
+    "value_fourier": 8,
+    "sharpness_cap": 4.0,
+    "bandwidth": 0.2,
+}
+"""TabPOINT's architecture, as its config.json gives it, made tiny."""
+
+
+def install_tabpoint(monkeypatch, folder):
+    """Installs a seeded random TabPOINT network, which serves both tasks.
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture.
+        folder: A directory for the checkpoint's two files.
+
+    Returns:
+        The directory.
+    """
+    if not sources.present(_tabpoint_source.SOURCE):
+        pytest.skip("needs TabPOINT's source")
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    _tabpoint_source.SOURCE.load()
+    trunk = importlib.import_module(f"{_tabpoint_source._ALIAS}.trunk")
+    config = dict(_TABPOINT)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        network = trunk.build(config.pop("arm"), config)
+        with torch.no_grad():
+            for parameter in network.parameters():
+                # What starts at zero would switch parts of the network off.
+                if parameter.ndim and not parameter.any():
+                    scale = 0.35 * parameter.shape[-1] ** -0.5
+                    parameter.normal_(std=scale)
+            # So that a query's weights differ from row to row.
+            network.metric[2].weight *= 10.0
+    safetensors.save_file(
+        {
+            name: tensor.contiguous()
+            for name, tensor in network.state_dict().items()
+        },
+        folder / "model.safetensors",
+    )
+    (folder / "config.json").write_text(
+        json.dumps({"model_type": "tabpoint", "model": _TABPOINT})
+    )
+    no_download_but(monkeypatch, folder)
+    return folder
+
+
+def upstream_tabpoint(monkeypatch, folder, *, seed):
+    """TabPOINT's own prediction, on a CPU.
+
+    It runs the options of TabPOINT's estimators (``_PROTOCOL`` of
+    ``tabpoint.estimators``), but for the limits that only a larger table meets.
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture.
+        folder: The checkpoint's directory.
+        seed: Upstream's ``random_state``.
+
+    Returns:
+        A function of ``(table, y, queries, task)``, two data frames, the
+        targets of the first and ``"regression"`` or ``"classification"``,
+        which returns the point predictions or the probabilities.
+    """
+    protocol = _tabpoint_source.SOURCE.load().protocol
+    runtime = importlib.import_module(f"{_tabpoint_source._ALIAS}._runtime")
+    monkeypatch.setitem(runtime.SETTINGS, "TABPOINT_DEVICE", "cpu")
+    monkeypatch.setitem(runtime.SETTINGS, "POINT_SEED", str(seed))
+    monkeypatch.setattr(protocol, "_MODEL", {})
+    return functools.partial(
+        protocol.diffusion_predict, str(folder), views=8, recipe="transforms"
+    )
+
+
+class UpstreamTabPOINT(sklearn_base.BaseEstimator):
+    """TabPOINT's regressor, as its distributions module reads one.
+
+    Args:
+        predict_rows: What :func:`upstream_tabpoint` returned.
+    """
+
+    device = "cpu"
+    """Where upstream does the arithmetic on the weights."""
+
+    def __init__(self, predict_rows):
+        self.predict_rows = predict_rows
+
+    def fit(self, X, y):
+        self.X_, self.y_ = X, y
+        return self
+
+    def predict(self, X):
+        return self.predict_rows(self.X_, self.y_, X, "regression")
 
 
 def install_tabpfn(monkeypatch, folder):
