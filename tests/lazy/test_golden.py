@@ -26,8 +26,8 @@ RTOL = {
     "limix": 1e-4,
 }
 """Relative tolerance per backend. Another machine's BLAS may round float32
-differently, which the narrowly spaced quantiles of TabICL and Kumo amplify
-most. LimiX moves by 4e-6 with the thread count alone.
+differently, which the narrowly spaced quantiles of TabICL, Kumo and EXAONE
+Tabular amplify most. LimiX moves by 4e-6 with the thread count alone.
 
 TabPFN has a file per CPU vendor (``golden_data.PER_VENDOR``), each recorded
 by the checkpoint workflow on a GitHub runner of that vendor.
@@ -49,7 +49,9 @@ float32, differed by up to 6.1e-6 of the peak between the runner (AVX2) that
 recorded it and a 4-core AVX-512 machine, so 2.5e-5 leaves a margin of four.
 Kumo's and TabICL's far-tail bins move by more than their relative tolerance
 on another CPU: by up to 7.1e-7 and 2.4e-7 of the peak on a 4-core x86 machine
-(TabICL's at one thread and at four), so 3e-6 leaves a margin of four.
+(TabICL's at one thread and at four), so 3e-6 leaves a margin of four. EXAONE
+Tabular's file, recorded on an AMD runner, differs from an Arm CPU by up to
+9.8e-7 of the peak beyond its relative tolerance, a margin of three.
 """
 
 
