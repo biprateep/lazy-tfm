@@ -125,8 +125,8 @@ The creators support EXAONE Tabular 1.5 on NVIDIA GPUs only. lazy runs the same
 network on a CPU too, in float32, where it is slow. With 8 members and 12
 columns, on an NVIDIA GB10 with the network already loaded (torch 2.16.0), 1,000
 context rows and 1,000 queries took 37 s on the 20-core Arm CPU and 0.5 s on the
-GPU. On the GPU, 10,000 context rows and 10,000 queries took 6.3 s, at a peak
-of 4.9 GB of GPU memory.
+GPU. On the GPU, 10,000 context rows and 10,000 queries took 5.9 s, at a peak
+of 5.2 GB of GPU memory.
 
 The code computes in double precision in places, which an Apple GPU cannot do.
 On a Mac, `device="auto"` therefore runs EXAONE Tabular on the CPU with a
