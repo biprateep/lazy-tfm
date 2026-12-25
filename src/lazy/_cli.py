@@ -9,7 +9,8 @@ installed: install a repository build that PyPI refuses in an extra, say, or
 download source code that is not on PyPI, which a model would otherwise do on
 first use, so that running it warms the cache before going offline. A backend
 whose extra is not installed is skipped, and one already complete is left
-alone, so the command is safe to run again.
+alone, so the command is safe to run again. Code whose license limits its use
+is downloaded only for a backend named on the command line.
 
 ``lazy models`` lists the pinned checkpoints, the models' and the encoders', and
 whether each is cached, with no network. ``lazy download NAME[:VERSION]``
@@ -71,7 +72,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "backends",
         nargs="*",
         metavar="BACKEND",
-        help="set up only these backends; all of them when none is named",
+        help=(
+            "set up only these backends; when none is named, all but those "
+            "whose code has a license that limits its use"
+        ),
     )
     commands.add_parser(
         "models",
@@ -107,12 +111,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(
             f"unknown backends {unknown}; known: {sorted(registry.ESTIMATORS)}"
         )
-    complete = [
-        cls.setup(dry_run=args.dry_run)
-        for name, cls in backends.items()
-        if not args.backends or name in args.backends
-    ]
-    return 0 if all(complete) else 1
+    complete = True
+    for name, cls in backends.items():
+        if args.backends and name not in args.backends:
+            continue
+        source = cls.pinned_source
+        if not args.backends and source is not None and source.license_note:
+            print(
+                f"{source.name}: skipped, since the license of its code limits "
+                f"its use (`lazy setup {name}` downloads it)."
+            )
+            continue
+        complete &= cls.setup(dry_run=args.dry_run)
+    return 0 if complete else 1
 
 
 def _models() -> int:

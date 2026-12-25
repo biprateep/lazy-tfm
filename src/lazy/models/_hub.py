@@ -74,11 +74,12 @@ references.
 
 
 class LicenseWarning(_warnings.LazyWarning):
-    """The license of weights that lazy is about to download.
+    """The license of weights or code that lazy is about to download.
 
     Issued before every download that finds nothing cached, so it shows
     again if that download fails. It names the license, which using the
-    weights accepts, and the model to cite as well as lazy.
+    weights or the code accepts, and for weights the model to cite as well as
+    lazy.
     """
 
 

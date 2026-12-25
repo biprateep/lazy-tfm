@@ -408,7 +408,9 @@ environment variable names, in an installed copy, or in lazy's own cache, into
 which it downloads the commit's archive. It checks the hash of a downloaded
 copy before running it, warns when any other copy is at another commit, and
 records in `provenance_` where the code came from. The extra lists only the
-code's dependencies.
+code's dependencies. If the license of the code limits how it may be used, set
+`license_note` as well. lazy then issues it as a `LicenseWarning` before the
+download, and `lazy setup` skips the backend unless its command line names it.
 
 ## Classes
 

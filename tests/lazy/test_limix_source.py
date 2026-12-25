@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """Finding LimiX's source and loading it under private names."""
 
+import dataclasses
 import functools
 import importlib
 from importlib import machinery
@@ -155,6 +156,25 @@ def test_with_no_source_the_pinned_archive_is_downloaded(clean_env, tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # the pinned commit: no warning
         assert _limix_source.SOURCE.load().loading.VALUE == 7
+
+
+def test_a_download_of_code_with_a_restrictive_license_says_so(
+    clean_env, tmp_path
+):
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(
+        _pinned_source.urllib.request,
+        "urlopen",
+        lambda url, timeout: io.BytesIO(_archive(tmp_path)),
+    )
+    source = dataclasses.replace(
+        _limix_source.SOURCE, license_note="No commercial use."
+    )
+    with pytest.warns(_hub.LicenseWarning, match="No commercial use"):
+        source.locate()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # It is cached now.
+        source.locate()
 
 
 @pytest.mark.parametrize("offline", ["argument", "HF_HUB_OFFLINE"])

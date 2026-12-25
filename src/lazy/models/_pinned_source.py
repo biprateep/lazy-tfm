@@ -51,6 +51,7 @@ import urllib.request
 
 from lazy import _home
 from lazy import _warnings
+from lazy.models import _hub
 
 __all__ = [
     "CACHE_ORIGIN",
@@ -138,6 +139,10 @@ class PinnedSource:
             the extra installs.
         branch: The branch that ``commit`` is on, which the check of the
             upstream releases follows; None for the default branch.
+        license_note: The license of the code, where it limits what a user
+            may do. Every download issues it as a
+            :class:`~lazy.models.LicenseWarning`, and ``lazy setup`` skips
+            the source unless its command line names the backend.
         warning: The class of the warning about another commit.
     """
 
@@ -153,6 +158,7 @@ class PinnedSource:
     dependencies: frozenset[str]
     marker: str = "__init__.py"
     branch: str | None = None
+    license_note: str = ""
     warning: type[SourceWarning] = SourceWarning
     # What load() returned: loading twice would give two copies of every
     # class, which breaks isinstance checks inside the model's own code.
@@ -256,6 +262,12 @@ class PinnedSource:
         root = self.cache_dir()
         if self.packages(root):
             return root
+        if self.license_note:
+            _warnings.warn(
+                f"Downloading {self.name}'s code. {self.license_note} Using "
+                "it accepts that license.",
+                _hub.LicenseWarning,
+            )
         root.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
             archive = pathlib.Path(scratch) / "source.tar.gz"
