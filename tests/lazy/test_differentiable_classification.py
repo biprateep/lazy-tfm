@@ -415,6 +415,33 @@ def test_bagging_with_absent_class_keeps_finite_gradients(
     )
 
 
+@pytest.mark.parametrize("bag_size", [1, 2])
+@pytest.mark.parametrize(
+    "backend", [name for name in BACKENDS if name != "tabfm"]
+)
+def test_the_pass_over_bags_that_lack_classes_matches_predict_proba(
+    backend, bag_size, monkeypatch, tmp_path
+):
+    # TabFM is left out: its pass refuses its native bags.
+    _skip_if_missing(backend)
+    _install_backend(backend, monkeypatch, tmp_path)
+    X, y, X_test, _ = _class_data(seed=1)
+    model = _build_backend(backend, n_estimators=4, bag_size=bag_size).fit(X, y)
+    # The bags hold different classes, so a class filled in at its place in
+    # the bag would be in another class's column for at least one of them.
+    held = {tuple(np.unique(y[group.rows])) for group in model.member_groups_}
+    assert len(held) > 1
+    dist = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y
+    )
+    np.testing.assert_allclose(
+        dist.probabilities().numpy(),
+        model.predict_proba(X_test),
+        rtol=0,
+        atol=1e-4,
+    )
+
+
 def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
     # TabICL hierarchical (>10 classes) refuses cleanly citing #788.
     pytest.importorskip("tabicl")
@@ -777,6 +804,34 @@ def test_the_ecoc_pass_handles_constant_slots_with_finite_gradients(
     dist.log_prob(codes).sum().backward()
     assert (
         bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
+    )
+
+
+def test_the_ecoc_pass_over_bags_of_one_class_matches_predict_proba(
+    monkeypatch,
+):
+    monkeypatch.setattr(standins.SoftKNNStandIn, "max_classes", {"v0": 3})
+    monkeypatch.setattr(
+        standins.SoftKNNStandIn, "supports_native_bagging", False
+    )
+    X, y, X_test, _ = _class_data(n_rows=48, n_classes=6, seed=1)
+    # In a larger bag, a task of one class holds only the merged classes,
+    # whose code the decoding skips, so a wrong code would not show.
+    model = standins.SoftKNNStandIn(
+        n_estimators=4,
+        bag_size=1,
+        class_extension="ecoc",
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    dist = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y
+    )
+    np.testing.assert_allclose(
+        dist.probabilities().numpy(),
+        model.predict_proba(X_test),
+        rtol=0,
+        atol=1e-12,
     )
 
 
