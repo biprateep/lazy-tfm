@@ -700,17 +700,12 @@ class CausiloQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         recipe = self._pinned_recipe(self.version)
-        extra = (
-            {"ecoc": self._uses_upstream_extension()}
-            if self._classifies()
-            else {}
-        )
         return {
             **super()._recipe(),
             "causilo": {
                 **recipe["regressor"],
                 **self._precision(),
-                **extra,
+                **self._extension_provenance(),
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }

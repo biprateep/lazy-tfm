@@ -1173,7 +1173,7 @@ class TabICLQuantile(
                 **_CLASS_RECIPES[self.version],
                 "class_shuffle_method": self._class_shuffle_method(),
                 "softmax_temperature": self._temperature(),
-                "hierarchical": self._uses_upstream_extension(),
+                **self._extension_provenance(),
             }
         return {
             **super()._recipe(),

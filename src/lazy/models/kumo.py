@@ -1104,11 +1104,6 @@ class KumoQuantile(
         return str(_PINNED_RECIPE["autocast_dtype"])
 
     def _recipe(self) -> dict[str, Any]:
-        extra = (
-            {"ecoc": self._uses_upstream_extension()}
-            if self._classifies()
-            else {}
-        )
         return {
             **super()._recipe(),
             "kumo": {
@@ -1116,7 +1111,7 @@ class KumoQuantile(
                 "outlier_threshold": self.outlier_threshold_,
                 "autocast": self._autocast_dtype(),
                 "trim_fraction": self._member_trim_fraction(),
-                **extra,
+                **self._extension_provenance(),
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }

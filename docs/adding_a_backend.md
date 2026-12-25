@@ -431,9 +431,10 @@ own order to each member, as its classifier does.
 Every version the backend classifies with is listed in the class attribute
 `max_classes`, mapped to the number of classes its model takes; a version
 whose package goes further lists in `many_classes` how, `"hierarchical"` or
-`"ecoc"`. A target with more classes than a version takes refuses before any
-weights load unless `many_classes` covers it or the caller passes
-`class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
+`"ecoc"`, and `_extension_provenance` says whether that ran, for the backend's
+entry in `provenance_`. A target with more classes than a version takes
+refuses before any weights load unless `many_classes` covers it or the caller
+passes `class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
 A backend without the two class hooks refuses classes with
 `NotImplementedError`, also before loading.
 

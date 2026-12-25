@@ -1911,6 +1911,17 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """Whether upstream's package takes this fit past ``max_classes``."""
         return self._exceeds_max_classes() and self.class_extension != "ecoc"
 
+    def _extension_provenance(self) -> dict[str, bool]:
+        """Whether upstream's way past ``max_classes`` ran, under its name.
+
+        For a backend's own entry in ``provenance_``; empty in a regression,
+        and for a version that ``many_classes`` does not list.
+        """
+        way = self.many_classes.get(self.version)
+        if way is None or not self._classifies():
+            return {}
+        return {way: self._uses_upstream_extension()}
+
     def _group_n_classes(self) -> int:
         """Class count seen by each native group (``limit`` under ECOC)."""
         if getattr(self, "_ecoc_codebook_", None) is not None:
