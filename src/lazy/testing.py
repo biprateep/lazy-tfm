@@ -332,6 +332,30 @@ def _check_scikit_learn_constructor(
         raise AssertionError("predict before fit did not raise NotFittedError")
 
 
+def _assert_quantiles_invert(
+    dist: distributions.Distribution | distributions.CategoricalDistribution,
+    quantiles: npt.NDArray[np.float64],
+    levels: npt.NDArray[np.float64],
+    atol: float,
+) -> None:
+    """Each row's CDF reaches every level at its quantile.
+
+    At a point mass the CDF jumps, from below the level to above it.
+
+    Args:
+        dist: The native distribution, of n_rows rows.
+        quantiles: Its quantiles, shape (n_rows, n_levels).
+        levels: Their levels, shape (n_levels,).
+        atol: The absolute tolerance on a level.
+    """
+    for row, values in enumerate(quantiles):
+        cdf = dist[row].cdf(values)[0]
+        before = cdf - dist[row].pmf(values)[0]
+        np.testing.assert_allclose(
+            np.clip(levels, before, cdf), levels, atol=atol
+        )
+
+
 def _check_common_api(name: str, params: Mapping[str, Any]) -> None:
     """Every prediction method answers in its shape, range and units.
 
@@ -371,11 +395,9 @@ def _check_common_api(name: str, params: Mapping[str, Any]) -> None:
         and bool((np.diff(quantiles, axis=1) >= 0).all()),
         "predict_quantiles decreases or has the wrong shape",
     )
-    dist = model.predict_distribution(X_test)
-    for row in range(n_rows):
-        np.testing.assert_allclose(
-            dist[row].cdf(quantiles[row])[0], levels, atol=1e-6
-        )
+    _assert_quantiles_invert(
+        model.predict_distribution(X_test), quantiles, levels, atol=1e-6
+    )
     cdfs = model.predict_cdf(X_test, _GRID)
     _require(
         cdfs.shape == pdfs.shape

@@ -33,6 +33,7 @@ import standins
 import threads
 
 import lazy
+from lazy import testing
 from lazy.models import _conformance
 from lazy.models import _device
 from lazy.models import _ensemble
@@ -499,12 +500,12 @@ def test_quantiles_invert_the_distribution(cls, data):
     X, z, X_test = data
     model = cls().fit(X, z)
     levels = np.array([0.2, 0.5, 0.8])
-    quantiles = model.predict_quantiles(X_test, levels)
-    dist = model.predict_distribution(X_test)
-    for row in range(len(X_test)):
-        np.testing.assert_allclose(
-            dist[row].cdf(quantiles[row])[0], levels, atol=1e-9
-        )
+    testing._assert_quantiles_invert(
+        model.predict_distribution(X_test),
+        model.predict_quantiles(X_test, levels),
+        levels,
+        atol=1e-9,
+    )
 
 
 def _point(method):
@@ -622,8 +623,10 @@ def test_predict_cdf_at_a_quantile_returns_its_level(cls, data):
     model = cls().fit(X, z)
     levels = np.array([0.2, 0.5, 0.8])
     quantiles = model.predict_quantiles(X_test[:4], levels)
+    dist = model.predict_distribution(X_test[:4])
     for row, values in enumerate(quantiles):
-        for level, value in zip(levels, values, strict=True):
+        masses = dist[row].pmf(values)[0]
+        for level, value, mass in zip(levels, values, masses, strict=True):
             # The middle bin's centre is the quantile, up to one ulp.
             edges = value + np.array([-3e-6, -1e-6, 1e-6, 3e-6])
             cdf = model.predict_cdf(
@@ -631,8 +634,13 @@ def test_predict_cdf_at_a_quantile_returns_its_level(cls, data):
                 lazy.Grid.from_edges(edges, normalization="trapezoid"),
             )
             # ppf and cdf invert each other up to float rounding, as in
-            # test_quantiles_invert_the_distribution.
-            np.testing.assert_allclose(cdf[0, 1], level, atol=1e-9)
+            # test_quantiles_invert_the_distribution. One ulp away from a
+            # point mass, the CDF is on either side of its jump.
+            np.testing.assert_allclose(
+                np.clip(level, cdf[0, 1] - mass, cdf[0, 1] + mass),
+                level,
+                atol=1e-9,
+            )
 
 
 @pytest.mark.parametrize("bag_size", [None, 40], ids=["unbagged", "bagged"])

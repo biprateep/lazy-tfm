@@ -30,8 +30,9 @@ LAZY_SEAMS = (
 SETTINGS = {"n_estimators": 2}
 """Small enough for the behavioral suite."""
 
-SPREAD = np.linspace(-1.5, 1.5, 9)
-"""Where the fake's quantiles sit, in standardized units of the target."""
+SPREAD = np.repeat(np.linspace(-1.5, 1.5, 5), [1, 2, 3, 2, 1])
+"""Where the fake's quantiles sit, in standardized units of the target. They
+repeat values, as the quantiles of weighted targets do."""
 
 
 class Engine:

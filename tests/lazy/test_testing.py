@@ -34,6 +34,16 @@ def test_every_check_passes_on_a_backend_that_meets_the_contract(
     testing.backend_checks("limix", **fakes.settings("limix"))[label]()
 
 
+def test_the_common_check_passes_where_quantiles_repeat_a_value(monkeypatch):
+    fakes.install("tabpoint", monkeypatch)
+    settings = fakes.settings("tabpoint")
+    dist = testing._fit("tabpoint", settings).predict_distribution(
+        testing._data()[2]
+    )
+    assert (dist.pmf(dist.ppf([0.5])[0]) > 0).any()
+    testing.backend_checks("tabpoint", **settings)["common_api"]()
+
+
 def test_the_gradient_checks_skip_a_backend_without_the_pass(monkeypatch):
     monkeypatch.delattr(lazy.LimiXBarDistribution, "_forward_group")
     for label in (
