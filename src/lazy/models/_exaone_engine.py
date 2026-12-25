@@ -534,21 +534,41 @@ def _loop_class() -> Any:
             self.query_rows[chunk] = [view.cpu() for view in views]
             self.pending[chunk] = len(views)
 
-        def complete_chunk(self, chunk: int, start: int, rows: int) -> None:
-            """Averages the members' quantiles, or their logits, of a chunk."""
-            del start, rows, self.query_rows[chunk]
-            outputs = self.results.pop(chunk)
-            mean = torch.zeros(outputs.shape[1:], dtype=torch.float64)
-            if self.owner.is_regression:
+        def stage(
+            self,
+            chunk: int,
+            start: int,
+            rows: int,
+            units: list[tuple[int, int]],
+            scores: Any,
+        ) -> None:
+            """Adds up the members' quantiles, sorted on the device."""
+            if not self.owner.is_regression:
+                super().stage(chunk, start, rows, units, scores)
+                return
+            if chunk not in self.results:
+                self.results[chunk] = torch.zeros(
+                    (rows, scores.shape[-1]), dtype=torch.float64
+                )
+            for (member, _), quantiles in zip(units, scores, strict=True):
                 # The quantiles of minus the target, which a member with a
                 # flipped sign returns, are in order again once sorted.
-                for output, target in zip(
-                    outputs, self.fitted.target_transforms, strict=True
-                ):
-                    mean += (output * target.sign).sort(dim=-1).values
-            else:
-                for output, member in zip(outputs, self.members, strict=True):
-                    mean[:, member.order] += output
-            self.outputs[chunk] = mean.div_(len(outputs)).numpy()
+                sign = self.fitted.target_transforms[member].sign
+                ordered = (quantiles * sign).sort(dim=-1).values
+                self.results[chunk] += ordered.cpu()
+                self.complete_member(chunk, member)
+            if self.pending[chunk] == 0:
+                self.complete_chunk(chunk, start, rows)
+
+        def complete_chunk(self, chunk: int, start: int, rows: int) -> None:
+            """Averages the members' quantiles, or their logits, of a chunk."""
+            del start, self.query_rows[chunk]
+            total = self.results.pop(chunk)
+            if not self.owner.is_regression:
+                logits = total
+                total = torch.zeros((rows, self.classes), dtype=torch.float64)
+                for output, member in zip(logits, self.members, strict=True):
+                    total[:, member.order] += output
+            self.outputs[chunk] = total.div_(len(self.members)).numpy()
 
     return Loop
