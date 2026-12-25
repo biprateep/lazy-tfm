@@ -106,6 +106,7 @@ class KumoQuantile(
     extra = "kumo"
     upstream_package = "sdm"
     native_output = "quantiles"
+    n_quantiles = 999
     differentiable_missing = True
     native_transforms = {"none": "identity"}
     auto_tokens = AUTO_TRANSFORMS
@@ -181,15 +182,12 @@ def _fit_group(self, X, y, group):
     return self._make_group(X, target, group, offset=offset, scale=scale)
 
 def _make_group(self, X, target, group, *, offset=0.0, scale=1.0):
-    tokens = _group_tokens(group)
     categorical = self._categorical_columns(group)
     handle = _KumoGroup(
         n_members=group.n_members,
         seed=group.seed,
         recipe=self._upstream_recipe(group),
-        transforms=tuple(
-            tokens[k % len(tokens)] for k in range(group.n_members)
-        ),
+        transforms=group.member_tokens(AUTO_TRANSFORMS),
         feat_shuffle_method=(
             AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
         ),
@@ -298,11 +296,12 @@ records one on the moved context) and decodes queries per member via
 `_cached_member_query` under `torch.utils.checkpoint.checkpoint`. See
 {doc}`models/kumo` for platform caveats, memory behaviour, and parity numbers.
 
-The number of quantiles, 999 at the pinned commit, is set as `n_quantiles_`
-at `fit`, since a prediction must not change the estimator, and a network that
-answers with another number raises. The base class checks every member's
-answer against the contract (a `QuantileDistribution` with one row per query)
-and trims over all of them.
+The number of quantiles, 999 at the pinned commit, is declared as
+`n_quantiles`. `QuantileHead` records it as `n_quantiles_` at `fit`, since a
+prediction must not change the estimator, and a network that answers with
+another number raises. The base class checks every member's answer against the
+contract (a `QuantileDistribution` with one row per query) and trims over all
+of them.
 `_predict_group` is still implemented, as the contract requires, as the
 trimmed mean of the group's own members.
 

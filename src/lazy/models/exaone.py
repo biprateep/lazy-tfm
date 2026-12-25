@@ -63,9 +63,6 @@ _CACHE_MEMORY_FRACTION = 0.8
 as upstream allows.
 """
 
-_N_QUANTILES = 999
-"""The quantiles the regression head returns per row, for both versions."""
-
 _PINNED_RECIPE: dict[str, Any] = {
     # The soft clip after the transform, in standard deviations.
     "outlier_threshold": 4.0,
@@ -184,6 +181,7 @@ class EXAONEQuantile(
     extra = "exaone"
     pinned_source = _exaone_source.SOURCE
     native_output = "quantiles"
+    n_quantiles = 999  # For both versions.
     # Upstream's power and robust transforms are fitted on z-scored and
     # clipped columns and are not the uniform transforms of those names;
     # lazy applies those names itself.
@@ -275,8 +273,7 @@ class EXAONEQuantile(
         return "its float16 pass needs FlashAttention, which this GPU lacks"
 
     def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
+        super()._after_fit()
         if self.kv_cache_:
             self._record_caches()
 
@@ -331,13 +328,11 @@ class EXAONEQuantile(
             The context.
         """
         recipe = self._pinned_recipe(self.version)
-        cycle = recipe["transforms"]
         return _exaone_engine.Context(
             X=X,
             y=y,
             categorical=self._categorical_columns(group),
-            transforms=group.native_transforms
-            or tuple(cycle[m.index % len(cycle)] for m in group.members),
+            transforms=group.member_tokens(recipe["transforms"]),
             outlier_threshold=self.outlier_threshold_,
             max_columns=recipe["max_columns"],
             feature_shuffle=group.feature_shuffle,
@@ -357,13 +352,10 @@ class EXAONEQuantile(
     def _predict_class_group(
         self, handle: _EXAONEGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
-        full[:, handle.present] = (
-            0.0
-            if handle.context is None
-            else self._network().predict(handle.fitted, X)
-        )
-        return full
+        if handle.context is None:
+            return self._all_class_logits(len(X), handle.present, 0.0)
+        logits = self._network().predict(handle.fitted, X)
+        return self._all_class_logits(len(X), handle.present, logits)
 
     # -- the network and its caches ------------------------------------------
 
@@ -422,15 +414,10 @@ class EXAONEQuantile(
             self._record_caches()
 
     def _recipe(self) -> dict[str, Any]:
-        extra = (
-            {"ecoc": self._uses_upstream_extension()}
-            if self._classifies()
-            else {}
-        )
         return {
             **super()._recipe(),
             "exaone": {
-                **extra,
+                **self._extension_provenance(),
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }

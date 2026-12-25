@@ -20,7 +20,7 @@ import fakes
 from lazy.models import causilo
 
 LAZY_SEAMS = (
-    "lazy.models.causilo._N_QUANTILES",
+    "lazy.models.causilo.CausiloQuantile.n_quantiles",
     "lazy.models.causilo._load_network",
 )
 """The private lazy names that :func:`install` replaces."""
@@ -148,7 +148,7 @@ def install(monkeypatch, recorder):
         monkeypatch,
         LAZY_SEAMS,
         {
-            "lazy.models.causilo._N_QUANTILES": SPREAD.size,
+            "lazy.models.causilo.CausiloQuantile.n_quantiles": SPREAD.size,
             "lazy.models.causilo._load_network": load,
         },
     )
@@ -259,7 +259,7 @@ def install_random_network(monkeypatch, folder, version="v1.0"):
         monkeypatch,
         LAZY_SEAMS,
         {
-            "lazy.models.causilo._N_QUANTILES": _N_QUANTILES,
+            "lazy.models.causilo.CausiloQuantile.n_quantiles": _N_QUANTILES,
             "lazy.models.causilo._load_network": load,
         },
     )

@@ -310,7 +310,8 @@ def install_causilo(monkeypatch, folder, version="v1.0"):
         else:
             network, head = fakes.causilo._small_network(release)
             _seed_parameters(torch, network)
-            levels = torch.linspace(0.001, 0.999, causilo._N_QUANTILES)
+            n_quantiles = causilo.CausiloQuantile.n_quantiles
+            levels = torch.linspace(0.001, 0.999, n_quantiles)
             with torch.no_grad():
                 head.output.bias.copy_(3 * torch.special.ndtri(levels))
         return network.eval().to(device)
@@ -342,10 +343,11 @@ def install_kumo(monkeypatch, folder):
         network = sdm.models.KumoTabular(
             task=task, size="small", pretrained=False, device="meta"
         )
+        n_quantiles = kumo.KumoQuantile.n_quantiles
         counts = (
             {"num_classes": 10, "num_quantiles": 0}
             if task == "classification"
-            else {"num_classes": 0, "num_quantiles": kumo._N_QUANTILES}
+            else {"num_classes": 0, "num_quantiles": n_quantiles}
         )
         network.models[task] = model._KumoTabular(**counts, **KUMO_TINY)
         _seed_parameters(torch, network)

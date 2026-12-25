@@ -21,7 +21,7 @@ from lazy.models import kumo
 
 LAZY_SEAMS = (
     "lazy.models.kumo._load_network",
-    "lazy.models.kumo._N_QUANTILES",
+    "lazy.models.kumo.KumoQuantile.n_quantiles",
 )
 """The private lazy names that :func:`install` replaces."""
 
@@ -292,7 +292,7 @@ def install(monkeypatch, recorder):
         LAZY_SEAMS,
         {
             "lazy.models.kumo._load_network": load,
-            "lazy.models.kumo._N_QUANTILES": SPREAD.size,
+            "lazy.models.kumo.KumoQuantile.n_quantiles": SPREAD.size,
         },
     )
     return kumo.KumoQuantile

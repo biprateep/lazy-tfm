@@ -318,17 +318,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         if self.kv_cache_:
             self._cache_members()
 
-    def _group_member_specs(
-        self, group: _members.MemberGroup
-    ) -> tuple[tuple[str, ...], list[tuple[int, int, int]]]:
-        """The pipeline tokens and seeds for each member in ``group``."""
-        recipe = _limix_preprocess.auto_tokens(self._n_members())
-        tokens = group.native_transforms or tuple(
-            recipe[member.index] for member in group.members
-        )
-        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
-        return tokens, list(seeds)
-
     def _fit_group_members(
         self,
         X: _typing.FloatArray,
@@ -340,7 +329,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> list[dict[str, Any]]:
         """Fits each member's pipeline and builds its stream entry."""
         categorical = self._categorical_columns(group)
-        tokens, seeds = self._group_member_specs(group)
+        tokens = group.member_tokens(
+            _limix_preprocess.auto_tokens(self._n_members())
+        )
+        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
         members = []
         for idx, (token, member_seed, target) in enumerate(
             zip(tokens, seeds, targets, strict=True)
@@ -402,10 +394,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     def _predict_class_group(
         self, handle: Any, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if "constant_class" in handle:
-            full[:, handle["constant_class"]] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle["constant_class"], 0.0)
         present = handle["present"]
         scaled_X = _apply_cls_scaler(handle["scaler"], X)
         temperature = self._temperature()
@@ -418,8 +408,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         pooled = special.logsumexp(member_log_probs, axis=0) - np.log(
             len(member_log_probs)
         )
-        full[:, present] = pooled
-        return full
+        return self._all_class_logits(len(X), present, pooled)
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray

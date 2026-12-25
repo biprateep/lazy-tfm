@@ -90,6 +90,10 @@ class MemberSpec:
     transform: _transforms.TransformSpec | None
     rows: _typing.IntArray | None = None
 
+    def recipe_token(self, recipe: Sequence[Any]) -> Any:
+        """The member's turn in ``recipe``, the model's own as tokens."""
+        return recipe[self.index % len(recipe)]
+
 
 @dataclasses.dataclass(frozen=True)
 class MemberGroup:
@@ -128,6 +132,12 @@ class MemberGroup:
     def n_members(self) -> int:
         """How many ensemble members the group serves."""
         return len(self.members)
+
+    def member_tokens(self, recipe: Sequence[Any]) -> tuple[Any, ...]:
+        """A token per member: ``native_transforms``, or ``recipe`` in turn."""
+        return self.native_transforms or tuple(
+            member.recipe_token(recipe) for member in self.members
+        )
 
 
 def _readonly_ints(
@@ -772,9 +782,7 @@ def _one_group_per_member(
     for member in members:
         if member.transform is None:
             tokens = (
-                None
-                if not auto_tokens
-                else (auto_tokens[member.index % len(auto_tokens)],)
+                (member.recipe_token(auto_tokens),) if auto_tokens else None
             )
             scaffold = None
         elif _is_native(member.transform, native):

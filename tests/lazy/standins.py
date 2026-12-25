@@ -103,7 +103,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         """Each member's rows, columns and transform, as the model would."""
         rng = np.random.default_rng(group.seed)
         members = []
-        for j in range(group.n_members):
+        for j, token in enumerate(group.member_tokens(self.auto_tokens)):
             rows = (
                 np.arange(len(X))
                 if group.member_rows is None
@@ -114,8 +114,6 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
                 if group.feature_shuffle
                 else np.arange(X.shape[1])
             )
-            tokens = group.native_transforms or self.auto_tokens
-            token = tokens[j % len(tokens)]
             members.append((X[rows][:, columns], y[rows], columns, token))
         return members
 

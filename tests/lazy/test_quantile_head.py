@@ -5,6 +5,7 @@
 import fakes
 import numpy as np
 import pytest
+import standins
 
 import lazy
 from lazy.models import _quantile_head
@@ -69,6 +70,19 @@ def test_a_varying_target_is_standardized_by_its_mean_and_std():
     offset, scale = _quantile_head.target_scaling(targets)
     assert offset == np.mean(targets)
     assert scale == np.std(targets) > 0
+
+
+class _Head(_quantile_head.QuantileHead, standins.QuantileStandIn):
+    """A quantile backend that does not say how many quantiles it returns."""
+
+
+def test_a_regression_records_the_declared_number_of_quantiles(monkeypatch):
+    X = np.random.default_rng(0).normal(size=(40, 2))
+    assert not hasattr(_Head().fit(X, X[:, 0]), "n_quantiles_")
+    monkeypatch.setattr(_Head, "n_quantiles", 19)
+    assert _Head().fit(X, X[:, 0]).n_quantiles_ == 19
+    classifier = _Head(task="classification").fit(X, X[:, 0] > 0)
+    assert not hasattr(classifier, "n_quantiles_")
 
 
 @pytest.mark.parametrize("name", ["tabicl", "kumo", "limix"])

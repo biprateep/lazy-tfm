@@ -848,9 +848,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         self, handle: Any, X: _typing.FloatArray
     ) -> _typing.FloatArray:
         if isinstance(handle, _ConstantClassGroup):
-            logits = np.full((len(X), self._group_n_classes()), -np.inf)
-            logits[:, handle.constant_class] = 0.0
-            return logits
+            return self._all_class_logits(len(X), handle.constant_class, 0.0)
         # Each member's logits, the classes' permutation undone, then the
         # log of the mean of their softmaxes at the temperature, in float64,
         # as upstream's average_before_softmax=False takes it in float32.
@@ -861,10 +859,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         pooled = special.logsumexp(log_probabilities, axis=0) - np.log(
             len(members)
         )
-        logits = np.full((len(X), self._group_n_classes()), -np.inf)
-        # A bag that lacks a class has no column for it.
-        logits[:, np.asarray(handle.classes_, dtype=np.intp)] = pooled
-        return logits
+        return self._all_class_logits(len(X), handle.classes_, pooled)
 
     def _model_specs(self, tabpfn: types.ModuleType) -> Any:
         """The shared network, as the model spec of one upstream regressor.

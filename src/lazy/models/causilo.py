@@ -88,11 +88,6 @@ from lazy.models import _quantile_head
 
 __all__ = ["CausiloQuantile"]
 
-_N_QUANTILES = 999
-"""The quantiles upstream's regression head returns per row, at the levels 0.001
-to 0.999 (``outputs`` in both checkpoints' config.json).
-"""
-
 _MEMBER_BATCH = 1
 """The members that Causilo's differentiable pass runs together.
 
@@ -230,6 +225,8 @@ class CausiloQuantile(
     extra = "causilo"
     upstream_package = "causilo"
     native_output = "quantiles"
+    # At the levels 0.001 to 0.999 (outputs in both checkpoints' config.json).
+    n_quantiles = 999
     native_transforms = {"none": "none"}
     supports_native_bagging = False
     member_combination = "quantile_average"
@@ -303,10 +300,6 @@ class CausiloQuantile(
                 "autocast, so mixed_precision=False cannot be honoured"
             )
         return None
-
-    def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
 
     def _fit_class_group(
         self,
@@ -410,10 +403,8 @@ class CausiloQuantile(
     def _predict_class_group(
         self, handle: _CausiloGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
-            full[:, handle.constant_class] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle.constant_class, 0.0)
         table = _table(X, handle.categorical)
         with _locks.network_lock(self._network()):
             state = handle.regressor._engine.state  # noqa: SLF001
@@ -430,9 +421,7 @@ class CausiloQuantile(
                 )
                 with np.errstate(divide="ignore"):
                     values = np.log(probs)
-        classes = np.asarray(handle.regressor.classes_, dtype=np.intp)
-        full[:, classes] = values
-        return full
+        return self._all_class_logits(len(X), handle.regressor.classes_, values)
 
     def _predict_group(
         self, handle: _CausiloGroup, X: _typing.FloatArray
@@ -707,17 +696,12 @@ class CausiloQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         recipe = self._pinned_recipe(self.version)
-        extra = (
-            {"ecoc": self._uses_upstream_extension()}
-            if self._classifies()
-            else {}
-        )
         return {
             **super()._recipe(),
             "causilo": {
                 **recipe["regressor"],
                 **self._precision(),
-                **extra,
+                **self._extension_provenance(),
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }

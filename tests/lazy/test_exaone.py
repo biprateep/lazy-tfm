@@ -340,7 +340,7 @@ def test_every_pinned_version_loads_and_answers(version, task, data):
     rising = np.sin(2.0 * X_test[:, 0])
     if task == "regression":
         locs = model.predict_distribution(X_test).locs
-        assert locs.shape == (len(X_test), exaone._N_QUANTILES)
+        assert locs.shape == (len(X_test), model.n_quantiles_)
         assert (np.diff(locs, axis=1) >= 0).all()
         assert np.corrcoef(locs.mean(axis=1), rising)[0, 1] > 0.95
     else:

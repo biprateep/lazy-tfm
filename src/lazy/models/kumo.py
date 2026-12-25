@@ -165,12 +165,6 @@ _PINNED_RECIPE: dict[str, Any] = {
 auto transforms.
 """
 
-_N_QUANTILES = 999
-"""The quantiles upstream's regression head returns per row, at the levels 0.001
-to 0.999 (``num_quantiles`` of sdm.models.KumoTabular at REPOSITORY_COMMIT, the
-same for every size).
-"""
-
 # Features in float64 and targets in float32, as upstream is handed them.
 _Array: TypeAlias = npt.NDArray[np.floating[Any]]
 
@@ -287,6 +281,9 @@ class KumoQuantile(
     extra = "kumo"
     upstream_package = "sdm"
     native_output = "quantiles"
+    # At the levels 0.001 to 0.999 (num_quantiles of sdm.models.KumoTabular at
+    # REPOSITORY_COMMIT, the same for every size).
+    n_quantiles = 999
     # The network fills NaN itself; the pass standardizes around it.
     differentiable_missing = True
     # Kumo's power, robust and rank transforms are fitted on z-scored and
@@ -413,10 +410,6 @@ class KumoQuantile(
             f"reads {read} from platform.mac_ver())"
         )
 
-    def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
-
     def _make_group(
         self,
         X: _typing.FloatArray,
@@ -426,16 +419,12 @@ class KumoQuantile(
         offset: float = 0.0,
         scale: float = 1.0,
     ) -> _KumoGroup:
-        tokens = _group_tokens(group)
         categorical = self._categorical_columns(group)
         handle = _KumoGroup(
             n_members=group.n_members,
             seed=group.seed,
             recipe=self._upstream_recipe(group),
-            # Upstream's round robin: member k runs token k % len(tokens).
-            transforms=tuple(
-                tokens[k % len(tokens)] for k in range(group.n_members)
-            ),
+            transforms=group.member_tokens(AUTO_TRANSFORMS),
             feat_shuffle_method=(
                 AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
             ),
@@ -544,19 +533,14 @@ class KumoQuantile(
     def _predict_class_group(
         self, handle: _KumoGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
-            full[:, handle.constant_class] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle.constant_class, 0.0)
         out = self._raw_output(handle, X)
         scores = out.numerical.cpu().double().numpy()
         if scores.ndim == 3:
             scores = scores.squeeze(0)
-        present = np.array(
-            [int(column) for column in out.numerical_columns], dtype=np.intp
-        )
-        full[:, present] = scores
-        return full
+        present = [int(column) for column in out.numerical_columns]
+        return self._all_class_logits(len(X), present, scores)
 
     def _predict_members(
         self, handle: _KumoGroup, X: _typing.FloatArray
@@ -1115,11 +1099,6 @@ class KumoQuantile(
         return str(_PINNED_RECIPE["autocast_dtype"])
 
     def _recipe(self) -> dict[str, Any]:
-        extra = (
-            {"ecoc": self._uses_upstream_extension()}
-            if self._classifies()
-            else {}
-        )
         return {
             **super()._recipe(),
             "kumo": {
@@ -1127,7 +1106,7 @@ class KumoQuantile(
                 "outlier_threshold": self.outlier_threshold_,
                 "autocast": self._autocast_dtype(),
                 "trim_fraction": self._member_trim_fraction(),
-                **extra,
+                **self._extension_provenance(),
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }

@@ -470,11 +470,9 @@ class TabICLQuantile(
             ):
                 logits = _averaged_logits(classifier, X)
             pooled = pooled + (weight / total) * logits
-        logits = np.full((len(X), self._group_n_classes()), -np.inf)
-        # A bag that lacks a class has no column for it.
-        present = np.asarray(handle.regressors[0].classes_, dtype=np.intp)
-        logits[:, present] = pooled / self._temperature()
-        return logits
+        present = handle.regressors[0].classes_
+        logits = pooled / self._temperature()
+        return self._all_class_logits(len(X), present, logits)
 
     def _fit_group(
         self,
@@ -540,9 +538,7 @@ class TabICLQuantile(
         shuffle = AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
         varied = shuffle != "none" or self._class_shuffle_method() != "none"
         n_members = group.n_members
-        planned = collections.Counter(
-            methods[i % len(methods)] for i in range(n_members)
-        )
+        planned = _cycled(methods, n_members)
 
         # Each regressor, with the members it stands for by norm method.
         fitted: list[tuple[Any, collections.Counter[str]]] = []
@@ -1175,7 +1171,7 @@ class TabICLQuantile(
                 **_CLASS_RECIPES[self.version],
                 "class_shuffle_method": self._class_shuffle_method(),
                 "softmax_temperature": self._temperature(),
-                "hierarchical": self._uses_upstream_extension(),
+                **self._extension_provenance(),
             }
         return {
             **super()._recipe(),

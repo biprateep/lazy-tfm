@@ -70,6 +70,10 @@ fit in memory calls `_go_uncached`, which turns them off with a warning. A fit
 may not change the members, their rows or their seeds, which the base class has
 already planned and recorded.
 
+`group.member_tokens(recipe)` gives the transform of each member, as the model's
+own tokens: the one that `transforms` names or, under `"auto"`, the member's
+turn in `recipe`.
+
 A categorical column reaches `_fit_group` and `_predict_group` as its codes,
 0 to k - 1, with NaN for a missing category; the scaffolded transforms and the
 soft clip leave it alone. A backend whose model encodes categories itself
@@ -419,17 +423,18 @@ A backend classifies once it implements `_fit_class_group` and
 opt-in ECOC). `_fit_class_group` gets the group's prepared context and its
 classes as codes in `[0, width)`, and returns a handle; `_predict_class_group`
 returns each query's log-probability of each class, shape `(n_queries, width)`,
-`-inf` for a class its context lacked. The shared layer reads the labels,
-stratifies the bags by class, and averages the groups' probabilities by their
-members' weights. `class_shuffle` asks the model to present the classes in its
-own order to each member, as its classifier does.
+`-inf` for a class its context lacked, which `_all_class_logits` fills in. The
+shared layer reads the labels, stratifies the bags by class, and averages the
+groups' probabilities by their members' weights. `class_shuffle` asks the model
+to present the classes in its own order to each member, as its classifier does.
 
 Every version the backend classifies with is listed in the class attribute
 `max_classes`, mapped to the number of classes its model takes; a version
 whose package goes further lists in `many_classes` how, `"hierarchical"` or
-`"ecoc"`. A target with more classes than a version takes refuses before any
-weights load unless `many_classes` covers it or the caller passes
-`class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
+`"ecoc"`, and `_extension_provenance` says whether that ran, for the backend's
+entry in `provenance_`. A target with more classes than a version takes
+refuses before any weights load unless `many_classes` covers it or the caller
+passes `class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
 A backend without the two class hooks refuses classes with
 `NotImplementedError`, also before loading.
 
