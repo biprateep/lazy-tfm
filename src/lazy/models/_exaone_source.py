@@ -84,6 +84,7 @@ SOURCE = _pinned_source.PinnedSource(
     name="EXAONE Tabular",
     backend="exaone",
     repository="https://github.com/LGAI-Research/EXAONE-Tabular",
+    branch="v1.5",
     commit="4e9b5fba73cf1bd3832cb93a9552b46a3448921a",
     manifest="d366c15eeb9fb892719066a61c0fbb933fdc6e33f45668dc2d9420df5833ecfa",
     layouts=(

@@ -46,26 +46,16 @@ def _pypi_version(package: str) -> str:
         return json.load(response)["info"]["version"]
 
 
-def _git_head(url: str, pinned: str) -> str:
-    """The commit at the head of the branch that a pin follows.
-
-    Args:
-        url: The repository.
-        pinned: The pinned commit.
-
-    Returns:
-        ``pinned`` while it is the head of any branch, such as the release
-        branch of EXAONE Tabular, else the head of the default branch.
-    """
+def _git_head(url: str, ref: str) -> str:
+    """The commit that a repository's ``ref`` names."""
     out = subprocess.run(
-        ["git", "ls-remote", url, "HEAD", "refs/heads/*"],
+        ["git", "ls-remote", "--exit-code", url, ref],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     ).stdout
-    heads = {ref: commit for commit, ref in map(str.split, out.splitlines())}
-    return pinned if pinned in heads.values() else heads["HEAD"]
+    return out.split()[0]
 
 
 def _file_hash(
@@ -177,7 +167,7 @@ def _packages() -> list[str]:
     locked = {_canonical(p["name"]): p["version"] for p in lock["package"]}
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
     git = {
-        _canonical(name): (source["git"], source["rev"])
+        _canonical(name): (source["git"], source["rev"], "HEAD")
         for name, source in pyproject["tool"]["uv"]["sources"].items()
         if "git" in source
     }
@@ -186,7 +176,9 @@ def _packages() -> list[str]:
     for backend in lazy.ESTIMATORS.values():
         source = getattr(backend, "pinned_source", None)
         if source is not None:
-            git[f"{source.name} source"] = (source.repository, source.commit)
+            branch = f"refs/heads/{source.branch}" if source.branch else "HEAD"
+            pin = (source.repository, source.commit, branch)
+            git[f"{source.name} source"] = pin
     lines = [
         "## Backend packages",
         "",
@@ -197,8 +189,8 @@ def _packages() -> list[str]:
         latest = _pypi_version(package)
         status = _status(locked[package], latest)
         lines.append(_row(package, locked[package], latest, status))
-    for package, (url, rev) in sorted(git.items()):
-        head = _git_head(url, rev)
+    for package, (url, rev, branch) in sorted(git.items()):
+        head = _git_head(url, branch)
         lines.append(_row(package, rev[:7], head[:7], _status(rev, head)))
     return lines
 

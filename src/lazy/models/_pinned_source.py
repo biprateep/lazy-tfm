@@ -136,6 +136,8 @@ class PinnedSource:
         distributions: The names the code's distribution has had.
         dependencies: The top-level modules that the packages import and
             the extra installs.
+        branch: The branch that ``commit`` is on, which the check of the
+            upstream releases follows; None for the default branch.
         warning: The class of the warning about another commit.
     """
 
@@ -150,6 +152,7 @@ class PinnedSource:
     distributions: tuple[str, ...]
     dependencies: frozenset[str]
     marker: str = "__init__.py"
+    branch: str | None = None
     warning: type[SourceWarning] = SourceWarning
     # What load() returned: loading twice would give two copies of every
     # class, which breaks isinstance checks inside the model's own code.
