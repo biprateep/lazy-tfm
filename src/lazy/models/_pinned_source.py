@@ -156,6 +156,9 @@ class PinnedSource:
     _loaded: types.SimpleNamespace | None = dataclasses.field(
         default=None, init=False
     )
+    # The checked copy that load() imports from. A load that failed is tried
+    # again on it: Python keeps the packages it had imported from there.
+    _copy: pathlib.Path | None = dataclasses.field(default=None, init=False)
     # Roots an environment variable named after the load, already warned of.
     _ignored: set[pathlib.Path] = dataclasses.field(
         default_factory=set, init=False
@@ -455,7 +458,7 @@ class PinnedSource:
 
         The copy is written from the bytes that were hashed, and removed
         when the process exits; tracebacks into the model's code point into
-        it.
+        it. The process makes it once.
 
         Args:
             root: lazy's cached source.
@@ -466,6 +469,8 @@ class PinnedSource:
         Raises:
             ImportError: If the cached files are not those of ``commit``.
         """
+        if self._copy is not None:
+            return self._copy
         again = (
             f"Delete {root} and run "
             f'lazy.download_checkpoint("{self.backend}") again.'
@@ -495,6 +500,7 @@ class PinnedSource:
             path = copy / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        self._copy = copy
         return copy
 
 

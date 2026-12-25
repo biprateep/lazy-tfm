@@ -70,6 +70,7 @@ def clean_env(monkeypatch, tmp_path):
     for name in [m for m in sys.modules if m.startswith(_ALIAS)]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.setattr(_limix_source.SOURCE, "_loaded", None)
+    monkeypatch.setattr(_limix_source.SOURCE, "_copy", None)
     monkeypatch.setattr(_limix_source.SOURCE, "_ignored", set())
     # The stand-in source needs none of LimiX's dependencies.
     monkeypatch.setattr(_limix_source.SOURCE, "dependencies", frozenset())
@@ -397,3 +398,23 @@ def test_the_cached_source_runs_from_a_private_copy(clean_env, tmp_path):
     assert limix.loading.VALUE == 7
     assert limix.source.root == root
     assert not pathlib.Path(limix.loading.__file__).is_relative_to(root)
+
+
+def test_a_load_that_was_interrupted_is_tried_again_on_the_same_copy(
+    clean_env, tmp_path
+):
+    _cached_source(clean_env, tmp_path)
+    source = _limix_source.SOURCE
+    importer, seen = source.importer, []
+
+    def interrupted_once(packages):
+        seen.append(packages)
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+        return importer(packages)
+
+    clean_env.setattr(source, "importer", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        source.load()
+    assert source.load().loading.VALUE == 7
+    assert seen[0] == seen[1]
