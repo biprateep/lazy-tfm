@@ -3,13 +3,12 @@
 ## Do I need a GPU?
 
 Most of the models need a GPU to be practical, and LimiX-2, TabFM, EXAONE
-Tabular and the medium and large sizes of Kumo Tabular need one. Without a
-GPU, we recommend
-TabICLv2, which is small, BSD-licensed and fast on a CPU,
-TabPFN-3.5-fast with a context of at most 5,000 rows, or Kumo Tabular's small
-size (`version="v1-small"`), whose weights also permit commercial use. {doc}`choosing` and {doc}`scaling` give the details.
-On an Apple silicon Mac, `device="auto"` uses its GPU, and {doc}`hardware`
-states what runs there.
+Tabular, TabPOINT and the medium and large sizes of Kumo Tabular need one.
+Without a GPU, we recommend TabICLv2, which is small, BSD-licensed and fast on
+a CPU, TabPFN-3.5-fast with a context of at most 5,000 rows, or Kumo Tabular's
+small size (`version="v1-small"`), whose weights also permit commercial use.
+{doc}`choosing` and {doc}`scaling` give the details. On an Apple silicon Mac,
+`device="auto"` uses its GPU, and {doc}`hardware` states what runs there.
 
 ## What does fit do?
 
@@ -20,14 +19,16 @@ Tabular it fits each member's preprocessing on the context and, with the key/val
 (`kv_cache=True`, the default), also runs the context through the network and stores the result,
 so it costs one forward pass over the context per member.
 
-TabPFN builds this
-cache with `fit_mode="fit_with_cache"`, TabICL with its own key/value cache,
-Kumo Tabular with the fitted context of its own `fit`, EXAONE Tabular with the
-cache of its own code and LimiX-2 with the cache that lazy ports. TabFM only stores the context at `fit`,
-and fits its classifiers and prefills their cache inside every `predict` call.
-With `kv_cache=False`, `fit` runs no forward pass and every chunk of queries
-reads the context again in `predict` (see {doc}`tfm` and {doc}`scaling`). The
-first `fit` of a model also downloads and caches its weights.
+TabPFN builds this cache with `fit_mode="fit_with_cache"`, TabICL with its own
+key/value cache, Kumo Tabular with the fitted context of its own `fit`, EXAONE
+Tabular with the cache of its own code and LimiX-2 with the cache that lazy
+ports. TabFM only stores the context at `fit`, and fits its classifiers and
+prefills their cache inside every `predict` call. TabPOINT has no cache, and
+its `fit` of a regression predicts the context in five parts, each from the
+other four, to choose how it turns weights into quantiles. With
+`kv_cache=False`, `fit` runs no forward pass and every chunk of queries reads
+the context again in `predict` (see {doc}`tfm` and {doc}`scaling`). The first
+`fit` of a model also downloads and caches its weights.
 
 ## Can I fine-tune?
 
@@ -57,7 +58,8 @@ and commercial or production use of the model's outputs also needs a
 separate license. EXAONE Tabular's weights (the EXAONE AI Model License
 Agreement 1.2 - NC) allow only research and education. Commercial use of its
 outputs needs a separate license too, and a publication must cite the model's
-name and version.
+name and version. TabPOINT's weights (CC BY-NC 4.0) and its code (the PolyForm
+Noncommercial License 1.0.0) both allow only noncommercial use.
 
 The networks of the pretrained encoders have licenses of their
 own, which {doc}`encoders` lists: the default network of each modality allows

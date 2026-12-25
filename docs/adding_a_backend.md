@@ -300,10 +300,10 @@ def _rebuild_caches(self):
 ```
 
 TabICL, Kumo Tabular, LimiX-2, Causilo and EXAONE Tabular implement both hooks.
-A backend whose handles hold no cache keeps the defaults, which pickle a handle
-whole and rebuild nothing. TabPFN's regressors still pickle their caches.
-`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds its
-caches.
+A backend whose handles hold no cache, such as TabPOINT, keeps the defaults,
+which pickle a handle whole and rebuild nothing. TabPFN's regressors still
+pickle their caches. `copy.deepcopy` goes through the same hooks, so a deep
+copy also rebuilds its caches.
 
 The base class resolves `device` into `device_` (`"cpu"`, `"cuda"`, `"cuda:<index>"` or
 `"mps"`) before the checkpoint is loaded, and sets `mixed_precision_` only on
@@ -408,7 +408,9 @@ environment variable names, in an installed copy, or in lazy's own cache, into
 which it downloads the commit's archive. It checks the hash of a downloaded
 copy before running it, warns when any other copy is at another commit, and
 records in `provenance_` where the code came from. The extra lists only the
-code's dependencies.
+code's dependencies. If the license of the code limits how it may be used, set
+`license_note` as well. lazy then issues it as a `LicenseWarning` before the
+download, and `lazy setup` skips the backend unless its command line names it.
 
 ## Classes
 
@@ -593,7 +595,7 @@ start.
 | ---- | ----- | ---------- |
 | A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_registry.py` |
 | A pinned recipe for every version | the backend's `recipes` | `register` |
-| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_lockfile.py` |
+| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release. If the license of the code limits how it may be used, the extra stays out of `all` | `[project.optional-dependencies]` in `pyproject.toml`; `NOT_IN_ALL` in `tests/lazy/test_packaging.py` for an extra outside `all` | `test_backend_completeness.py`, `test_lockfile.py`, `test_packaging.py` |
 | The upstream package among the optional modules mypy may miss | `[[tool.mypy.overrides]]` in `pyproject.toml` | mypy, without the extras installed |
 | A description of every checkpoint for the docs' tables | the fields above, in `CHECKPOINTS` in `src/lazy/models/_hub.py` | `test_backend_completeness.py` |
 | A one-sentence account of the method for the docs' tables | the backend's `method_note` | `test_backend_completeness.py` |

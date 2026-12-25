@@ -28,14 +28,13 @@ GPU (float16 for most of them and bfloat16 for TabFM's weights).
 
 ## Apple silicon
 
-Every model but EXAONE Tabular runs on an Apple GPU, in single precision, with
-the limits below. Each of them was fitted afresh
-on the CPU and on the GPU of an Apple M3 Ultra
-(28 CPU cores, 60 GPU cores, 256 GB of memory, macOS 27.2.1, Python 3.12.16,
-torch 2.14.0 at its default 20 threads, tabpfn 10.3.0, tabicl 2.2.1, tabfm
-1.0.1, structured-data-models 0.3.0, causilo 1.5.1), at its defaults with
-`device="auto"` and `random_state=0`, on the first 300 `california_housing`
-rows, and predicted the next 50:
+Every model but EXAONE Tabular and TabPOINT runs on an Apple GPU, in single
+precision, with the limits below. Each of them was fitted afresh on the CPU and
+on the GPU of an Apple M3 Ultra (28 CPU cores, 60 GPU cores, 256 GB of memory,
+macOS 27.2.1, Python 3.12.16, torch 2.14.0 at its default 20 threads, tabpfn
+10.3.0, tabicl 2.2.1, tabfm 1.0.1, structured-data-models 0.3.0, causilo
+1.5.1), at its defaults with `device="auto"` and `random_state=0`, on the first
+300 `california_housing` rows, and predicted the next 50:
 
 | Model | Ran on | CPU against `"auto"` | Seed 0 against seed 1 |
 |---|---|---:|---:|
@@ -59,9 +58,9 @@ model's defaults, and ran TabPFN contexts larger than TabPFN allows on a CPU
 
 The limits are these:
 
-- **EXAONE Tabular runs on the CPU.** Its code computes in double precision in
-  places, which PyTorch does not have on Metal. `"auto"` runs it on the CPU
-  with a warning, and `device="mps"` raises.
+- **EXAONE Tabular and TabPOINT run on the CPU.** Their code computes in double
+  precision in places, which PyTorch does not have on Metal. `"auto"` runs them
+  on the CPU with a warning, and `device="mps"` raises.
 - **Kumo Tabular needs macOS 26.6.2 or later on the GPU.** NVIDIA's network
   writes matrix products into strided views of a buffer. On the M3 Ultra
   above, with macOS 26.0.1, Metal filled them with wrong values, silently,
@@ -98,6 +97,7 @@ and not run.
 | Kumo Tabular | Possible in principle: its optional Triton kernels would run through ROCm's Triton, and fall back to PyTorch where Triton is missing |
 | Causilo | Not mentioned by Causilo; v1.0 uses PyTorch's standard attention, and v1.5 disables its optional Triton kernels when `torch.version.hip` is set and falls back to PyTorch, so expected to work |
 | EXAONE Tabular | Its creators ask for an NVIDIA GPU. Possible in principle: its optional Triton kernels would run through ROCm's Triton, and fall back to PyTorch where they fail, and lazy runs it in float32 where PyTorch has no FlashAttention for the GPU |
+| TabPOINT | Not mentioned by its creators; it uses PyTorch's standard operations, and needs a GPU with bfloat16 support under mixed precision |
 
 On a CPU, the models run on Linux, macOS and Windows. On an
 NVIDIA GPU under Windows, LimiX-2 needs `triton`, which PyTorch installs on

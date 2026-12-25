@@ -169,6 +169,18 @@ def test_naming_kumo_installs_nothing(backends, capsys):
     assert not capsys.readouterr().out
 
 
+def test_code_under_a_restrictive_license_is_fetched_only_by_name(
+    backends, capsys
+):
+    monkeypatch, _, fetched = backends
+    monkeypatch.setattr(_limix_source.SOURCE, "license_note", "Research only.")
+    assert _cli.main(["setup"]) == 0
+    assert not fetched
+    assert "`lazy setup limix` downloads it" in capsys.readouterr().out
+    assert _cli.main(["setup", "limix"]) == 0
+    assert fetched == [True]
+
+
 def test_an_unknown_backend_is_an_error(backends):
     with pytest.raises(SystemExit):
         _cli.main(["setup", "kumoo"])

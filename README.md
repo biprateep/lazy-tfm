@@ -113,6 +113,7 @@ warning.
 | Kumo Tabular | `"kumo"` | v1-large, v1-medium, v1-small | quantiles | `kumo` |
 | Causilo | `"causilo"` | v1.5, v1.0 | quantiles | `causilo` |
 | EXAONE Tabular | `"exaone"` | v1.5, v1.5-fast | quantiles | `exaone` |
+| TabPOINT | `"tabpoint"` | v1 (weights on request) | weights of the context rows, as quantiles | `tabpoint` |
 
 `LazyModel()` with no name gives TabPFN v3.5. Without a GPU, TabICLv2,
 Causilo v1.0 and Kumo Tabular v1-small run on a CPU, and TabPFN v3.5-fast up
@@ -132,15 +133,16 @@ pip install lazy-tfm                # the grid, metrics, datasets and TabPFN
 pip install 'lazy-tfm[plotting]'    # matplotlib, for the figures
 pip install 'lazy-tfm[tabicl]'      # one more backend
 pip install 'lazy-tfm[encoders]'    # the pretrained encoders of images, spectra, text and time series
-pip install 'lazy-tfm[all]'         # every backend and extra, but tirex
+pip install 'lazy-tfm[all]'         # every backend and extra, but tirex and tabpoint
 ```
 
 `lazy-tfm[tabpfn]` still installs, as an empty alias. On Linux, PyTorch's
 default wheel carries CUDA's libraries, several GB; the installation page
 gives the recipe for the CPU-only wheel.
 
-PyPI cannot install everything that TabFM, LimiX-2 and EXAONE Tabular need, so
-`lazy setup` completes them after their extras. The [installation page](https://lazy-tfm.readthedocs.io/en/latest/installation.html)
+PyPI cannot install everything that TabFM, LimiX-2, EXAONE Tabular and TabPOINT need, so
+`lazy setup` completes them after their extras (`lazy setup tabpoint` for
+TabPOINT, whose code allows only noncommercial use). The [installation page](https://lazy-tfm.readthedocs.io/en/latest/installation.html)
 lists every extra and explains each backend's needs.
 
 The package is installed as `lazy-tfm` and imported as `lazy`.

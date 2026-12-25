@@ -2,13 +2,13 @@
 # Copyright (c) 2025 Biprateep Dey
 """What every backend with a quantile regression head shares.
 
-A model whose regressor answers with quantiles of the predictive CDF
-(TabICL, Kumo Tabular, Causilo and EXAONE Tabular) needs the same pieces
-around it: the levels the quantiles sit at (:func:`quantile_levels`), its
-targets standardized in float64 before the model sees them in float32
-(:func:`target_scaling`), and the native grid and density tabulation that
-:class:`QuantileHead` holds. :mod:`lazy.models` exports all three, for a
-backend in another package; the class says what such a backend implements.
+A model whose regressor answers with quantiles of the predictive CDF needs
+the same pieces around it: the levels the quantiles sit at
+(:func:`quantile_levels`), its targets standardized in float64 before the
+model sees them in float32 (:func:`target_scaling`), and the native grid and
+density tabulation that :class:`QuantileHead` holds. :mod:`lazy.models` exports
+all three, for a backend in another package; the class says what such a backend
+implements.
 """
 
 from __future__ import annotations

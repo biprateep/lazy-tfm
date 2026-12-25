@@ -25,20 +25,22 @@ returns:
 
 ## Each model's native output
 
-TabPFN and LimiX-2 predict the probability of each of several thousand
-buckets, TabICL, Kumo Tabular, Causilo and EXAONE Tabular predict 999
-quantiles, and TabFM predicts the
-probability of equal-mass bins, averaged over shifted copies of them. lazy keeps each of these
-as one of three kinds of distribution: {class}`~lazy.distributions.HistogramDistribution` (bucket
-masses, for TabPFN and LimiX), {class}`~lazy.distributions.QuantileDistribution`
-(for TabICL, Kumo Tabular, Causilo and EXAONE Tabular) and
-{class}`~lazy.distributions.MixtureDistribution`
-(weighted mixtures of histograms, quantiles, or nested mixtures flattened on
-construction, as from bagging or TabFM's shifted bins). Every operation is
-exact on the piecewise-linear CDF that the model implies. For a mixture that
-includes a {class}`~lazy.distributions.QuantileDistribution`, `bins`,
-`to_histogram()`, and `to_qp()` raise `TypeError` because knots can vary by
-row; call `histogramize(bins)` with explicit edges instead.
+TabPFN and LimiX-2 predict the probability of each of several thousand buckets,
+TabICL, Kumo Tabular, Causilo and EXAONE Tabular predict 999 quantiles, and
+TabFM predicts the probability of equal-mass bins, averaged over shifted copies
+of them. TabPOINT predicts a weight for each context row, and its creators'
+code turns the weights into quantiles at the same 999 levels. lazy keeps each
+of these as one of three kinds of distribution:
+{class}`~lazy.distributions.HistogramDistribution` (bucket masses, for TabPFN
+and LimiX), {class}`~lazy.distributions.QuantileDistribution` (for TabICL, Kumo
+Tabular, Causilo, EXAONE Tabular and TabPOINT) and
+{class}`~lazy.distributions.MixtureDistribution` (weighted mixtures of
+histograms, quantiles, or nested mixtures flattened on construction, as from
+bagging or TabFM's shifted bins). Every operation is exact on the
+piecewise-linear CDF that the model implies. For a mixture that includes a
+{class}`~lazy.distributions.QuantileDistribution`, `bins`, `to_histogram()`,
+and `to_qp()` raise `TypeError` because knots can vary by row; call
+`histogramize(bins)` with explicit edges instead.
 
 `predict_distribution` returns this answer as it is, as a
 {mod}`lazy.distributions` object whose methods follow scipy.stats and LSST
@@ -201,6 +203,7 @@ grid of each backend:
 | `kumo`   | 1,500 equal bins over the context targets, padded by 25% each side. |
 | `causilo` | 1,500 equal bins over the context targets, padded by 25% each side. |
 | `exaone` | 1,500 equal bins over the context targets, padded by 25% each side. |
+| `tabpoint` | 1,500 equal bins over the context targets, padded by 25% each side. |
 
 The native bucket grids reach far into both tails, including below zero.
 Passing a grid restricts the range, and `"native"` asks for the native grid

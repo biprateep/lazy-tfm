@@ -476,7 +476,7 @@ pools unchanged.
   network changes at each step. `transforms=("none",)` and
   `outlier_threshold=None` qualify, and so do the default recipes on CPU of
   every built-in backend that has a differentiable pass, which is each but
-  EXAONE Tabular (TabPFN v3.5, TabICL, TabFM, LimiX-2, Causilo 1.0,
+  EXAONE Tabular and TabPOINT (TabPFN v3.5, TabICL, TabFM, LimiX-2, Causilo 1.0,
   Causilo 1.5, and Kumo Tabular; Kumo's MPS path does not qualify because
   upstream runs it in float32).
 

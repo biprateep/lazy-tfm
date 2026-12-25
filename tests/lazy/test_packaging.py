@@ -46,6 +46,7 @@ def test_public_api_is_importable():
 
 
 NOT_IN_ALL = {
+    "tabpoint": "its code's licence restricts commercial use",
     "tirex": "its package's own licence restricts commercial use",
 }
 """The extras that ``all`` leaves out, with the reason for each."""

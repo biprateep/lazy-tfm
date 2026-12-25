@@ -45,7 +45,7 @@ dependencies = [
 "Changelog" = "https://github.com/biprateep/lazy-tfm/blob/main/CHANGELOG.md"
 
 # `lazy setup` installs what PyPI cannot: TabFM's repository build and the
-# source of LimiX and of EXAONE Tabular (see src/lazy/_cli.py).
+# source of LimiX, EXAONE Tabular and TabPOINT (see src/lazy/_cli.py).
 [project.scripts]
 lazy = "lazy._cli:main"
 
@@ -89,6 +89,13 @@ exaone = [
     # does not have already.
     "torch>=2.9.1",
     "psutil>=5.9",
+]
+tabpoint = [
+    # TabPOINT's code is downloaded at a pinned commit, not installed (see
+    # lazy.models._pinned_source). Its license restricts commercial use, so
+    # `all` leaves this extra out.
+    "torch>=2.10",
+    "safetensors>=0.4.3",
 ]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
@@ -134,8 +141,8 @@ qp = [
     "qp-prob>=1.1", # LSST DESC's PDF package: to_qp()/from_qp() and its file formats, for RAIL
 ]
 # Everything: every backend and every interoperability extra. A new extra
-# joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
-# whose package's own licence restricts commercial use.
+# joins this list too (tests/lazy/test_packaging.py checks it), except tirex
+# and tabpoint, whose code is under licences that restrict commercial use.
 all = [
     "lazy-tfm[causilo,encoders,exaone,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn,tfc-t0]",
 ]

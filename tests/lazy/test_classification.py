@@ -1526,6 +1526,7 @@ def test_every_pinned_checkpoint_keeps_its_key_and_task():
         "tabfm:v1.1",
         "tabpfn:v3.5",
         "tabpfn:v3.5-fast",
+        "tabpoint:v1",
     }
     for key, spec in _hub.CHECKPOINTS.items():
         assert spec.key == key

@@ -26,6 +26,7 @@ from lazy.models import _exaone_source
 from lazy.models import _hub
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
+from lazy.models import _tabpoint_source
 from lazy.models import _weights
 from lazy.models import causilo
 from lazy.models import exaone
@@ -34,6 +35,7 @@ from lazy.models import limix
 from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
+from lazy.models import tabpoint
 
 
 @pytest.fixture(autouse=True)
@@ -466,6 +468,14 @@ _REAL = [
         marks=pytest.mark.skipif(
             not sources.present(_exaone_source.SOURCE),
             reason="needs EXAONE Tabular",
+        ),
+    ),
+    pytest.param(
+        tabpoint.TabPOINTQuantile,
+        {},
+        marks=pytest.mark.skipif(
+            not sources.present(_tabpoint_source.SOURCE),
+            reason="needs TabPOINT",
         ),
     ),
     pytest.param(

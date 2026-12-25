@@ -74,11 +74,12 @@ references.
 
 
 class LicenseWarning(_warnings.LazyWarning):
-    """The license of weights that lazy is about to download.
+    """The license of weights or code that lazy is about to download.
 
     Issued before every download that finds nothing cached, so it shows
     again if that download fails. It names the license, which using the
-    weights accepts, and the model to cite as well as lazy.
+    weights or the code accepts, and for weights the model to cite as well as
+    lazy.
     """
 
 
@@ -358,9 +359,10 @@ class Checkpoint:
             return _GatedError(
                 f"The {name} weights are gated on Hugging Face, and this "
                 f"machine has no access to them. To get it, accept their "
-                f"license at {page} while logged in to Hugging Face, then "
-                "log in here with `hf auth login`, or set the environment "
-                "variable HF_TOKEN to a token of that account."
+                f"license at {page} while logged in to Hugging Face; some "
+                "owners then approve each request by hand. Once you have "
+                "access, log in here with `hf auth login`, or set the "
+                "environment variable HF_TOKEN to a token of that account."
             )
         return _GatedError(
             f"Hugging Face denied access to the {name} weights. Accept their "
@@ -805,6 +807,32 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="no",
             task="classification",
+        ),
+        # TabPOINT's one set of weights serves both tasks. Upstream does not
+        # number it, so "v1" is lazy's name for this revision. Its count of
+        # parameters is inferred from the size of the file.
+        Checkpoint(
+            backend="tabpoint",
+            version="v1",
+            repo_id="kingofabs/tabpoint",
+            package="tabpoint",
+            commercial_use=False,
+            allow_patterns=("config.json", "model.safetensors"),
+            revision="a1086a03f8cad284b420938a80de3176525696c0",
+            license_note=(
+                "TabPOINT weights are released by the RGK Lab of the "
+                "University of Toronto under CC BY-NC 4.0: commercial use "
+                "needs a separate license. Read it at "
+                "https://huggingface.co/kingofabs/tabpoint before use."
+            ),
+            size_note="~87 MB.",
+            display_name="TabPOINT",
+            parameters=21_715_603,
+            size_bytes=86_873_884,
+            license_name="CC BY-NC 4.0, non-commercial, access on request",
+            gpu="recommended",
+            cpu="no",
+            task="both",
         ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
@@ -1295,6 +1323,7 @@ DEFAULT_VERSIONS: dict[str, str] = {
     "tabfm": "v1.0",
     "tabicl": "v2",
     "tabpfn": "v3.5",
+    "tabpoint": "v1",
 }
 """The version each backend loads when none is asked for.
 
@@ -1792,7 +1821,8 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
          'tabicl:v2', 'tabicl:v2:classifier', 'tabpfn:v2',
          'tabpfn:v2.5', 'tabpfn:v2.5:classifier', 'tabpfn:v2.6',
          'tabpfn:v2.6:classifier', 'tabpfn:v2:classifier', 'tabpfn:v3',
-         'tabpfn:v3.5', 'tabpfn:v3.5-fast', 'tabpfn:v3:classifier']
+         'tabpfn:v3.5', 'tabpfn:v3.5-fast', 'tabpfn:v3:classifier',
+         'tabpoint:v1']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

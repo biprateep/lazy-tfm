@@ -20,6 +20,7 @@ on:
           - tabfm
           - tabicl
           - tabpfn
+          - tabpoint
           - encoders
           - shared
         default: all
@@ -71,6 +72,7 @@ jobs:
             "tabfm",
             "tabicl",
             "tabpfn",
+            "tabpoint",
         ]
 
         record = os.environ["RECORD"].strip()
@@ -155,11 +157,13 @@ jobs:
     - name: Install the locked backend packages
       if: runner.os != 'Linux'
       run: uv sync --locked --all-extras --python 3.12
-    # PyPI has neither LimiX's code nor EXAONE Tabular's, and the tests that
+    # PyPI has no code of LimiX, EXAONE Tabular or TabPOINT, and the tests that
     # need it skip where it is missing.
     - name: Download the code that is not on PyPI
       if: env.RECORD == ''
-      run: uv run --no-sync lazy setup
+      run: |
+        uv run --no-sync lazy setup
+        uv run --no-sync lazy setup tabpoint  # Skipped unless it is named.
     - name: Run the checkpoint tests
       if: env.RECORD == ''
       run: |

@@ -112,7 +112,9 @@ data, lazy warns when a member's context is larger, and bagging with a smaller
 `bag_size` keeps every member within it (see {doc}`scaling`). lazy also warns
 above 60,000 rows on Kumo Tabular, the largest tables it was pretrained on,
 and above 100,000 on EXAONE Tabular, to which its own package cuts a larger
-context.
+context. A TabPOINT regression raises an error where a member would read more
+than 10,000 rows, which `bag_size=10_000` avoids, and a TabPOINT classification
+warns above 100,000.
 
 Under `transforms="auto"`, TabFM gives each member a random subset of 500
 columns when a table has more, and an explicit `transforms` turns that cap off. At the other end, TabFM sizes its
@@ -200,7 +202,7 @@ column of pandas' `category` type that is not ordered (see {doc}`interface`). An
 ordered one is read as the codes of its categories, as numbers in their order.
 None of the models guesses that a numeric column with few distinct values is a
 category, as some of them do upstream. TabPFN, Kumo Tabular, Causilo, EXAONE
-Tabular and LimiX-2 encode a categorical column as they
+Tabular, TabPOINT and LimiX-2 encode a categorical column as they
 were trained to. On LimiX-2, one-hot encoding can widen the table considerably
 for a marked column with many categories (up to the 10^6-cell fallback guard),
 which increases fit and prediction time and memory. TabICL and TabFM

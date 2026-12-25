@@ -153,8 +153,8 @@ the model's own setting.
 
 MANY_CLASSES: tuple[str, ...] = ("hierarchical", "ecoc")
 """How an upstream classifier goes beyond its own number of classes, which a
-backend declares in ``many_classes``: a hierarchy of classifiers (TabICL's),
-or error-correcting output codes (ECOC, Kumo's, Causilo's and EXAONE's).
+backend declares in ``many_classes``: a hierarchy of classifiers, or
+error-correcting output codes (ECOC).
 """
 
 REQUIRED_PROVENANCE: tuple[str, ...] = (
@@ -1523,11 +1523,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     def setup(cls, *, dry_run: bool) -> bool:
         """Finishes installing the model where its pip extra cannot.
 
-        ``lazy setup`` calls it on every registered backend, or on those
-        named on its command line. It installs or fetches what PyPI cannot
-        provide, prints a line saying what it did, and does nothing when the
-        extra is not installed or the install is already complete, so that
-        it is safe to run again. The default downloads ``pinned_source``; a
+        ``lazy setup`` calls it on the backends named on its command line,
+        or else on every registered one whose ``pinned_source`` has no
+        ``license_note``. It installs or fetches what PyPI cannot provide,
+        prints a line saying what it did, and does nothing when the extra is
+        not installed or the install is already complete, so that it is safe
+        to run again. The default downloads ``pinned_source``; a
         model without one has nothing to do, and prints nothing.
 
         Args:

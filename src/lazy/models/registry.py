@@ -39,6 +39,7 @@ from lazy.models import limix
 from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
+from lazy.models import tabpoint
 
 __all__ = [
     "BUILTIN",
@@ -145,6 +146,7 @@ for _cls in (
     tabfm.TabFMHistogram,
     tabicl.TabICLQuantile,
     tabpfn.TabPFNBarDistribution,
+    tabpoint.TabPOINTQuantile,
 ):
     _register(_cls.backend or "", _cls, plugin=None)
 
@@ -179,8 +181,9 @@ def list_estimators() -> list[str]:
     """Returns the backend names, sorted.
 
     Examples:
-        >>> list_estimators()
-        ['causilo', 'exaone', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
+        >>> list_estimators()  # doctest: +NORMALIZE_WHITESPACE
+        ['causilo', 'exaone', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn',
+         'tabpoint']
     """
     return sorted(ESTIMATORS)
 

@@ -63,6 +63,7 @@ from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning
 from lazy.models.tabicl import TabICLQuantile
 from lazy.models.tabpfn import TabPFNBarDistribution
+from lazy.models.tabpoint import TabPOINTQuantile
 
 __all__ = [
     "CHECKPOINTS",
@@ -91,6 +92,7 @@ __all__ = [
     "TabFMPerformanceWarning",
     "TabICLQuantile",
     "TabPFNBarDistribution",
+    "TabPOINTQuantile",
     "UnknownNameError",
     "WeightOptimizationResult",
     "capabilities",

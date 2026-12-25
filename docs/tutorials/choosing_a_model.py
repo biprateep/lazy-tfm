@@ -38,11 +38,12 @@
 # ## Setup
 #
 # On Google Colab, the cell below installs the package with the five backends
-# compared here (lazy has seven backends in all, including
-# [Causilo](https://lazy-tfm.readthedocs.io/en/latest/models/causilo.html) and
-# [EXAONE Tabular](https://lazy-tfm.readthedocs.io/en/latest/models/exaone.html),
-# which install with the `causilo` and `exaone` extras). LimiX's source and
-# TabFM's streaming repository build are not on PyPI, so `lazy setup`
+# compared here (lazy has eight backends in all, including
+# [Causilo](https://lazy-tfm.readthedocs.io/en/latest/models/causilo.html),
+# [EXAONE Tabular](https://lazy-tfm.readthedocs.io/en/latest/models/exaone.html)
+# and [TabPOINT](https://lazy-tfm.readthedocs.io/en/latest/models/tabpoint.html),
+# which install with the `causilo`, `exaone` and `tabpoint` extras). LimiX's
+# source and TabFM's streaming repository build are not on PyPI, so `lazy setup`
 # (commented out on the second line) installs them, while Kumo Tabular's
 # `structured-data-models` package installs from PyPI with its extra (see
 # [Installation](https://lazy-tfm.readthedocs.io/en/latest/installation.html)).
