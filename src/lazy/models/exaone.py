@@ -46,7 +46,6 @@ from typing import Any
 import numpy as np
 
 from lazy import _typing
-from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _device
@@ -273,20 +272,10 @@ class EXAONEQuantile(
             )
         return None
 
-    def _resolve_device(self) -> bool:
-        fell_back = super()._resolve_device()
-        if self.mixed_precision_ and not _device.has_flash_attention(
-            self.device_
-        ):
-            _warnings.warn(
-                f"{self.display_name} runs in float16 only with "
-                "FlashAttention, which this GPU lacks, so it runs in "
-                "float32, which is slower. Pass mixed_precision=False to do "
-                "so without this warning.",
-                _ensemble.PerformanceWarning,
-            )
-            self.mixed_precision_ = False
-        return fell_back
+    def _mixed_precision_problem(self, device: str) -> str | None:
+        if _device.has_flash_attention(device):
+            return None
+        return "its float16 pass needs FlashAttention, which this GPU lacks"
 
     def _after_fit(self) -> None:
         if not self._classifies():

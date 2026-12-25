@@ -336,10 +336,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     :meth:`prefetch` for downloads beside the weights,
     :meth:`clear_upstream_caches` for upstream's own caches, :meth:`setup`
     for ``lazy setup``, ``cpu_note`` for the CPU warning,
-    :meth:`_device_problem` for a device the model cannot use, and
-    :meth:`_relocated_provenance` for the provenance entries a backend
-    derives from the device, which unpickling under ``device="auto"``
-    brings up to date. Each defaults to doing nothing.
+    :meth:`_device_problem` for a device the model cannot use,
+    :meth:`_mixed_precision_problem` for a GPU that lacks what its reduced
+    precision needs, and :meth:`_relocated_provenance` for the provenance
+    entries a backend derives from the device, which unpickling brings up
+    to date. Each defaults to doing nothing.
 
     Attributes:
         display_name: The model's name in progress bars and warnings.
@@ -1558,6 +1559,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         del device  # Unused: no limit by default.
         return None
 
+    def _mixed_precision_problem(self, device: str) -> str | None:
+        """Why ``mixed_precision`` cannot run on ``device`` here, or None.
+
+        A backend overrides it for a need of its reduced-precision pass. A
+        problem runs the model in float32, with a warning.
+
+        Args:
+            device: The CUDA device, such as ``"cuda:0"``.
+
+        Returns:
+            The reason, as a clause, or None.
+        """
+        del device  # Unused: no limit by default.
+        return None
+
     def _refuse_device(self, device: str, problem: str) -> None:
         """Raises the error for a named device the model cannot use.
 
@@ -1573,11 +1589,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"{problem}. Use device='cpu' or device='auto'."
         )
 
+    def _resolve_precision(self) -> None:
+        """Sets ``mixed_precision_`` for ``device_``.
+
+        Reduced precision exists only on CUDA; on any other device every
+        backend runs in float32.
+        """
+        self.mixed_precision_ = bool(self.mixed_precision) and str(
+            self.device_
+        ).startswith("cuda")
+        if not self.mixed_precision_:
+            return
+        problem = self._mixed_precision_problem(self.device_)
+        if problem is not None:
+            self.mixed_precision_ = False
+            _warnings.warn(
+                f"{self.display_name} runs in float32 on "
+                f"device={self.device_!r}, which is slower: {problem}. Pass "
+                "mixed_precision=False to do so without this warning.",
+                PerformanceWarning,
+            )
+
     def _resolve_device(self) -> bool:
         """Sets ``device_`` from ``device``, and ``mixed_precision_`` for it.
-
-        Reduced precision exists only on a GPU; on a CPU every backend runs
-        in float32.
 
         Returns:
             Whether ``"auto"`` moved the model to the CPU, with a warning,
@@ -1601,9 +1635,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             )
             device = "cpu"
         self.device_ = device
-        self.mixed_precision_ = bool(self.mixed_precision) and str(
-            self.device_
-        ).startswith("cuda")
+        self._resolve_precision()
         return problem is not None
 
     @own_precision()
@@ -2812,10 +2844,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Under ``device="auto"``, a fitted model resolves ``device_`` and
         ``mixed_precision_`` again, so a model fitted on a GPU predicts on
-        the CPU where there is none. ``provenance_`` records them, with the
-        backend's own entries from :meth:`_relocated_provenance`. An
-        explicit device is kept, unless :meth:`_device_problem` rules it out
-        on this machine.
+        the CPU where there is none. An explicit device is kept, unless
+        :meth:`_device_problem` rules it out on this machine, and only
+        ``mixed_precision_`` is resolved again; where the machine lacks the
+        device, the first prediction says so. ``provenance_`` records both,
+        with the backend's own entries from :meth:`_relocated_provenance`.
 
         Args:
             state: The pickled ``__dict__``.
@@ -2839,18 +2872,23 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 self.regressor_ = self.handles_[0]
         if "checkpoint_" in state:
             self._relocate_checkpoint = True
-        if "device_" in state and _device.is_auto(self.device):
+        if "device_" not in state or self.device_ == self.device == "cpu":
+            return
+        if _device.is_auto(self.device):
             self._resolve_device()
-            self.provenance_ = {
-                **self.provenance_,
-                "device": self.device_,
-                "mixed_precision": self.mixed_precision_,
-                **self._relocated_provenance(),
-            }
-        elif "device_" in state and self.device_ != "cpu":
+        else:
             problem = self._device_problem(self.device_)
             if problem is not None:
                 self._refuse_device(self.device_, problem)
+            if not _device.is_present(self.device_):
+                return
+            self._resolve_precision()
+        self.provenance_ = {
+            **self.provenance_,
+            "device": self.device_,
+            "mixed_precision": self.mixed_precision_,
+            **self._relocated_provenance(),
+        }
 
     def _relocated_provenance(self) -> dict[str, Any]:
         """The backend's provenance entries that follow the device.

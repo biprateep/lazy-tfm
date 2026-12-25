@@ -16,6 +16,7 @@ __all__ = [
     "has_flash_attention",
     "indexed",
     "is_auto",
+    "is_present",
     "memory_allowance",
     "release_host_memory",
     "release_memory",
@@ -332,6 +333,22 @@ def _cuda_memory(gpu: Any) -> _CudaMemory:
         reserved=int(reserved),
         allocated=int(allocated),
     )
+
+
+def is_present(device: str) -> bool:
+    """Whether this machine has the device that ``device`` names.
+
+    Args:
+        device: A device string, such as ``"cuda:0"``.
+
+    Returns:
+        False for a GPU that is missing here, or without torch.
+    """
+    try:
+        resolve_device(device)
+    except (ImportError, RuntimeError):
+        return False
+    return True
 
 
 def _available_memory() -> int:

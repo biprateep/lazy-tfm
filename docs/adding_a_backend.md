@@ -314,7 +314,9 @@ A backend whose model or settings cannot run on a device overrides
 which writes wrong products into strided views). The base class then runs the
 model on the CPU with a warning under `device="auto"`, and raises a
 `ValueError` before the checkpoint is loaded when the device was named
-outright.
+outright. Likewise, `_mixed_precision_problem(device)` returns what the reduced
+precision of a backend lacks on a GPU (FlashAttention, for EXAONE Tabular), and
+the base class then warns and leaves `mixed_precision_` unset.
 
 A backend runs on CUDA, on an Apple GPU (MPS) and on the CPU, and these rules
 keep it there:

@@ -255,6 +255,35 @@ def test_unpickling_onto_a_named_device_the_model_cannot_use_is_an_error(
         pickle.loads(saved)
 
 
+class _HalfPrecisionBrokenLater(standins.HistogramStandIn):
+    broken = False
+
+    def _mixed_precision_problem(self, device):
+        return "it broke" if self.broken else None
+
+
+def test_unpickling_onto_a_gpu_without_the_reduced_precision_uses_float32(
+    data, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    X, z, _ = data
+    model = _HalfPrecisionBrokenLater(device="cuda:0").fit(X, z)
+    assert model.mixed_precision_ is True
+    saved = pickle.dumps(model)
+    monkeypatch.setattr(_HalfPrecisionBrokenLater, "broken", True)
+    with pytest.warns(lazy.PerformanceWarning, match="float32.*it broke"):
+        restored = pickle.loads(saved)
+    assert restored.mixed_precision_ is False
+    assert restored.provenance_["mixed_precision"] is False
+    # A machine without the GPU cannot tell what it lacks.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.PerformanceWarning)
+        assert pickle.loads(saved).mixed_precision_ is True
+
+
 def test_the_cpu_warning_suggests_every_cpu_friendly_declaration(data, no_gpu):
     expected = set()
     for name, cls in lazy.ESTIMATORS.items():
