@@ -403,10 +403,8 @@ class CausiloQuantile(
     def _predict_class_group(
         self, handle: _CausiloGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
-            full[:, handle.constant_class] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle.constant_class, 0.0)
         table = _table(X, handle.categorical)
         with _locks.network_lock(self._network()):
             state = handle.regressor._engine.state  # noqa: SLF001
@@ -423,9 +421,7 @@ class CausiloQuantile(
                 )
                 with np.errstate(divide="ignore"):
                     values = np.log(probs)
-        classes = np.asarray(handle.regressor.classes_, dtype=np.intp)
-        full[:, classes] = values
-        return full
+        return self._all_class_logits(len(X), handle.regressor.classes_, values)
 
     def _predict_group(
         self, handle: _CausiloGroup, X: _typing.FloatArray

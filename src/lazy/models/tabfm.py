@@ -807,10 +807,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     ) -> _typing.FloatArray:
         y, X_context, group = handle["y"], handle["X"], handle["group"]
         present = np.unique(y)
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if present.size < 2:
-            full[:, int(present[0])] = 0.0
-            return full
+            return self._all_class_logits(len(X), present, 0.0)
         classes, mean_logits = self._group_logits(
             self._network(),
             group,
@@ -821,10 +819,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             getattr(group, "member_rows", None),
             raw_fallback=True,
         )
-        full[:, classes.astype(int)] = (
-            np.asarray(mean_logits, dtype=np.float64) / self._temperature()
-        )
-        return full
+        logits = np.asarray(mean_logits, dtype=np.float64) / self._temperature()
+        return self._all_class_logits(len(X), classes, logits)
 
     def _group_logits(
         self,

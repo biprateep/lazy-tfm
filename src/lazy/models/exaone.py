@@ -352,13 +352,10 @@ class EXAONEQuantile(
     def _predict_class_group(
         self, handle: _EXAONEGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
-        full[:, handle.present] = (
-            0.0
-            if handle.context is None
-            else self._network().predict(handle.fitted, X)
-        )
-        return full
+        if handle.context is None:
+            return self._all_class_logits(len(X), handle.present, 0.0)
+        logits = self._network().predict(handle.fitted, X)
+        return self._all_class_logits(len(X), handle.present, logits)
 
     # -- the network and its caches ------------------------------------------
 

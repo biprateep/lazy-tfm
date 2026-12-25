@@ -394,10 +394,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     def _predict_class_group(
         self, handle: Any, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if "constant_class" in handle:
-            full[:, handle["constant_class"]] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle["constant_class"], 0.0)
         present = handle["present"]
         scaled_X = _apply_cls_scaler(handle["scaler"], X)
         temperature = self._temperature()
@@ -410,8 +408,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         pooled = special.logsumexp(member_log_probs, axis=0) - np.log(
             len(member_log_probs)
         )
-        full[:, present] = pooled
-        return full
+        return self._all_class_logits(len(X), present, pooled)
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray

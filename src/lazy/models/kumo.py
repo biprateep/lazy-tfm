@@ -533,19 +533,14 @@ class KumoQuantile(
     def _predict_class_group(
         self, handle: _KumoGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
-            full[:, handle.constant_class] = 0.0
-            return full
+            return self._all_class_logits(len(X), handle.constant_class, 0.0)
         out = self._raw_output(handle, X)
         scores = out.numerical.cpu().double().numpy()
         if scores.ndim == 3:
             scores = scores.squeeze(0)
-        present = np.array(
-            [int(column) for column in out.numerical_columns], dtype=np.intp
-        )
-        full[:, present] = scores
-        return full
+        present = [int(column) for column in out.numerical_columns]
+        return self._all_class_logits(len(X), present, scores)
 
     def _predict_members(
         self, handle: _KumoGroup, X: _typing.FloatArray

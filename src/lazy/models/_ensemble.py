@@ -694,10 +694,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Returns:
             Each query's log-probability of each class, up to a constant
-            per row (logits will do), shape (n_queries, ``n_classes_``),
-            each row depending on its own query alone: finite, or ``-inf``
-            for a class the group's context lacks, with at least one
-            finite entry per row. A prediction leaves the handle as it
+            per row (logits will do), shape (n_queries,
+            :meth:`_group_n_classes`), each row depending on its own query
+            alone: finite, or ``-inf`` for a class the group's context
+            lacks, which :meth:`_all_class_logits` fills in, with at least
+            one finite entry per row. A prediction leaves the handle as it
             found it.
 
         Raises:
@@ -1928,6 +1929,25 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             return int(self.max_classes[self.version])
         return int(self.n_classes_)
 
+    def _all_class_logits(
+        self, n_rows: int, present: Any, logits: Any
+    ) -> _typing.FloatArray:
+        """Logits of every class, ``-inf`` for those a group's context lacks.
+
+        Args:
+            n_rows: How many queries the group answers.
+            present: The codes of the classes the context holds, shape
+                (n_present,), or one code.
+            logits: Their logits, shape (n_rows, n_present), or 0 for one
+                class, whose probability is 1.
+
+        Returns:
+            The logits, shape (n_rows, :meth:`_group_n_classes`).
+        """
+        full = np.full((n_rows, self._group_n_classes()), -np.inf)
+        full[:, np.asarray(present, dtype=np.intp)] = logits
+        return full
+
     def _iter_group_handles(
         self,
     ) -> Iterator[tuple[_members.MemberGroup, Any]]:
@@ -2622,8 +2642,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             task_log_probs: list[_typing.FloatArray] = []
             for kind, value in group_slots:
                 if kind == "constant":
-                    log_probs = np.full((n_rows, limit), -np.inf)
-                    log_probs[:, value] = 0.0
+                    log_probs = self._all_class_logits(n_rows, value, 0.0)
                 else:
                     shifted, probs = self._checked_class_logits(
                         self._predict_class_group(

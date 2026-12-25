@@ -470,11 +470,9 @@ class TabICLQuantile(
             ):
                 logits = _averaged_logits(classifier, X)
             pooled = pooled + (weight / total) * logits
-        logits = np.full((len(X), self._group_n_classes()), -np.inf)
-        # A bag that lacks a class has no column for it.
-        present = np.asarray(handle.regressors[0].classes_, dtype=np.intp)
-        logits[:, present] = pooled / self._temperature()
-        return logits
+        present = handle.regressors[0].classes_
+        logits = pooled / self._temperature()
+        return self._all_class_logits(len(X), present, logits)
 
     def _fit_group(
         self,
