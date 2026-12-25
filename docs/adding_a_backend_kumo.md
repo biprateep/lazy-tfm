@@ -182,15 +182,12 @@ def _fit_group(self, X, y, group):
     return self._make_group(X, target, group, offset=offset, scale=scale)
 
 def _make_group(self, X, target, group, *, offset=0.0, scale=1.0):
-    tokens = _group_tokens(group)
     categorical = self._categorical_columns(group)
     handle = _KumoGroup(
         n_members=group.n_members,
         seed=group.seed,
         recipe=self._upstream_recipe(group),
-        transforms=tuple(
-            tokens[k % len(tokens)] for k in range(group.n_members)
-        ),
+        transforms=group.member_tokens(AUTO_TRANSFORMS),
         feat_shuffle_method=(
             AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
         ),

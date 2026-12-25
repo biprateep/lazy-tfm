@@ -419,16 +419,12 @@ class KumoQuantile(
         offset: float = 0.0,
         scale: float = 1.0,
     ) -> _KumoGroup:
-        tokens = _group_tokens(group)
         categorical = self._categorical_columns(group)
         handle = _KumoGroup(
             n_members=group.n_members,
             seed=group.seed,
             recipe=self._upstream_recipe(group),
-            # Upstream's round robin: member k runs token k % len(tokens).
-            transforms=tuple(
-                tokens[k % len(tokens)] for k in range(group.n_members)
-            ),
+            transforms=group.member_tokens(AUTO_TRANSFORMS),
             feat_shuffle_method=(
                 AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
             ),

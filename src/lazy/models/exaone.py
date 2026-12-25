@@ -328,13 +328,11 @@ class EXAONEQuantile(
             The context.
         """
         recipe = self._pinned_recipe(self.version)
-        cycle = recipe["transforms"]
         return _exaone_engine.Context(
             X=X,
             y=y,
             categorical=self._categorical_columns(group),
-            transforms=group.native_transforms
-            or tuple(cycle[m.index % len(cycle)] for m in group.members),
+            transforms=group.member_tokens(recipe["transforms"]),
             outlier_threshold=self.outlier_threshold_,
             max_columns=recipe["max_columns"],
             feature_shuffle=group.feature_shuffle,

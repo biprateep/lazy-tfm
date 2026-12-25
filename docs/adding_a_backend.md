@@ -70,6 +70,10 @@ fit in memory calls `_go_uncached`, which turns them off with a warning. A fit
 may not change the members, their rows or their seeds, which the base class has
 already planned and recorded.
 
+`group.member_tokens(recipe)` gives the transform of each member, as the model's
+own tokens: the one that `transforms` names or, under `"auto"`, the member's
+turn in `recipe`.
+
 A categorical column reaches `_fit_group` and `_predict_group` as its codes,
 0 to k - 1, with NaN for a missing category; the scaffolded transforms and the
 soft clip leave it alone. A backend whose model encodes categories itself

@@ -318,17 +318,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         if self.kv_cache_:
             self._cache_members()
 
-    def _group_member_specs(
-        self, group: _members.MemberGroup
-    ) -> tuple[tuple[str, ...], list[tuple[int, int, int]]]:
-        """The pipeline tokens and seeds for each member in ``group``."""
-        recipe = _limix_preprocess.auto_tokens(self._n_members())
-        tokens = group.native_transforms or tuple(
-            recipe[member.index] for member in group.members
-        )
-        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
-        return tokens, list(seeds)
-
     def _fit_group_members(
         self,
         X: _typing.FloatArray,
@@ -340,7 +329,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> list[dict[str, Any]]:
         """Fits each member's pipeline and builds its stream entry."""
         categorical = self._categorical_columns(group)
-        tokens, seeds = self._group_member_specs(group)
+        tokens = group.member_tokens(
+            _limix_preprocess.auto_tokens(self._n_members())
+        )
+        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
         members = []
         for idx, (token, member_seed, target) in enumerate(
             zip(tokens, seeds, targets, strict=True)
