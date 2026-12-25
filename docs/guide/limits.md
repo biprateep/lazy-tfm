@@ -47,7 +47,7 @@ their place one step past that end:
   far-outside numbers. There is no new parameter; to read an end level as
   missing instead, set it to missing (`NaN`) in the data before predicting.
 
-  In our benchmark across 3,996 fits (all six backends for regression, four for
+  In our benchmark across 3,996 fits (six backends for regression, four for
   classification; three seeds; 512 context rows), end-level coding lowered
   regression CRPS on 8 datasets by 11.3% (95% bootstrap interval 2.0% to 24.3%
   lower; 6 of 6 models improved; 90% interval coverage moved from 79.9% to
@@ -109,7 +109,10 @@ bagging is its bag (see {doc}`scaling`).
 LimiX-2 states no maximum context size, but on DC1 photometry its accuracy
 degrades above about 20,000 context rows (see {doc}`../models/limix`). On any
 data, lazy warns when a member's context is larger, and bagging with a smaller
-`bag_size` keeps every member within it (see {doc}`scaling`).
+`bag_size` keeps every member within it (see {doc}`scaling`). lazy also warns
+above 60,000 rows on Kumo Tabular, the largest tables it was pretrained on,
+and above 100,000 on EXAONE Tabular, to which its own package cuts a larger
+context.
 
 Under `transforms="auto"`, TabFM gives each member a random subset of 500
 columns when a table has more, and an explicit `transforms` turns that cap off. At the other end, TabFM sizes its
@@ -196,7 +199,8 @@ A column is categorical only when `categorical_features` marks it: by default, a
 column of pandas' `category` type that is not ordered (see {doc}`interface`). An
 ordered one is read as the codes of its categories, as numbers in their order.
 None of the models guesses that a numeric column with few distinct values is a
-category, as some of them do upstream. TabPFN, Kumo Tabular, Causilo and LimiX-2 encode a categorical column as they
+category, as some of them do upstream. TabPFN, Kumo Tabular, Causilo, EXAONE
+Tabular and LimiX-2 encode a categorical column as they
 were trained to. On LimiX-2, one-hot encoding can widen the table considerably
 for a marked column with many categories (up to the 10^6-cell fallback guard),
 which increases fit and prediction time and memory. TabICL and TabFM

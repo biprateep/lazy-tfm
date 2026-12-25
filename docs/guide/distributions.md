@@ -26,11 +26,13 @@ returns:
 ## Each model's native output
 
 TabPFN and LimiX-2 predict the probability of each of several thousand
-buckets, TabICL, Kumo Tabular and Causilo predict 999 quantiles, and TabFM predicts the
+buckets, TabICL, Kumo Tabular, Causilo and EXAONE Tabular predict 999
+quantiles, and TabFM predicts the
 probability of equal-mass bins, averaged over shifted copies of them. lazy keeps each of these
 as one of three kinds of distribution: {class}`~lazy.distributions.HistogramDistribution` (bucket
 masses, for TabPFN and LimiX), {class}`~lazy.distributions.QuantileDistribution`
-(for TabICL, Kumo Tabular and Causilo) and {class}`~lazy.distributions.MixtureDistribution`
+(for TabICL, Kumo Tabular, Causilo and EXAONE Tabular) and
+{class}`~lazy.distributions.MixtureDistribution`
 (weighted mixtures of histograms, quantiles, or nested mixtures flattened on
 construction, as from bagging or TabFM's shifted bins). Every operation is
 exact on the piecewise-linear CDF that the model implies. For a mixture that
@@ -198,6 +200,7 @@ grid of each backend:
 | `tabfm`  | The union of every shifted copy's bin edges.                        |
 | `kumo`   | 1,500 equal bins over the context targets, padded by 25% each side. |
 | `causilo` | 1,500 equal bins over the context targets, padded by 25% each side. |
+| `exaone` | 1,500 equal bins over the context targets, padded by 25% each side. |
 
 The native bucket grids reach far into both tails, including below zero.
 Passing a grid restricts the range, and `"native"` asks for the native grid

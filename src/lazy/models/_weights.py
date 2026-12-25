@@ -32,6 +32,7 @@ import sys
 import threading
 from typing import Any, TypeVar
 
+from lazy.models import _device
 from lazy.models import _hub
 
 __all__ = [
@@ -100,8 +101,8 @@ def clear_model_cache() -> int:
     A fitted model keeps the network it ran on, so the memory is returned
     only once no fitted model refers to it either. The caches an upstream
     package keeps of its own go too (each backend's
-    ``clear_upstream_caches``), and freed GPU memory is handed back to the
-    driver.
+    ``clear_upstream_caches``), and the freed memory of a GPU, and that of
+    the host which copies to a GPU use, is handed back to the system.
 
     Returns:
         How many networks were dropped.
@@ -117,6 +118,7 @@ def clear_model_cache() -> int:
         torch = sys.modules.get("torch")
         if torch is not None and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
+            _device.release_host_memory("cuda")
         if torch is not None and torch.backends.mps.is_available():
             torch.mps.empty_cache()
     return dropped

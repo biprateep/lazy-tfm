@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import pathlib
 import re
 from typing import Any
 
@@ -12,8 +13,10 @@ __all__ = [
     "dedicated_memory_left",
     "free_memory",
     "has_dedicated_memory",
+    "has_flash_attention",
     "indexed",
     "is_auto",
+    "is_present",
     "memory_allowance",
     "release_host_memory",
     "release_memory",
@@ -160,8 +163,10 @@ def free_memory(device: object) -> int | None:
     held in a segment with a live block cannot be released): the device's free
     memory and the memory PyTorch holds unused, which its allocator reuses,
     within the cap that ``torch.cuda.set_per_process_memory_fraction`` sets,
-    less what PyTorch has allocated. On MPS, the share of system memory
-    Metal recommends for the GPU, less what PyTorch already holds there.
+    less what PyTorch has allocated. An integrated GPU can also take the
+    system's memory that holds copies of files. On MPS, the share of system
+    memory Metal recommends for the GPU, less what PyTorch already holds
+    there.
 
     Args:
         device: A torch device, or its string form, such as ``"cuda:0"``.
@@ -251,12 +256,49 @@ def has_dedicated_memory(device: object) -> bool:
     """
     if str(device).split(":", 1)[0] != "cuda":
         return False
+    return _is_integrated(device) is False
+
+
+def _is_integrated(device: object) -> bool | None:
+    """Whether a CUDA GPU shares the system's memory.
+
+    Args:
+        device: A CUDA device, or its string form, such as ``"cuda:0"``.
+
+    Returns:
+        What the GPU's properties say, or None when they do not say.
+    """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     gpu = torch.device(str(device))
     index = torch.cuda.current_device() if gpu.index is None else gpu.index
     properties = torch.cuda.get_device_properties(index)
-    return not getattr(properties, "is_integrated", True)
+    integrated = getattr(properties, "is_integrated", None)
+    return None if integrated is None else bool(integrated)
+
+
+def has_flash_attention(device: object) -> bool:
+    """Whether a CUDA GPU can run PyTorch's FlashAttention kernels.
+
+    PyTorch has them for NVIDIA GPUs since the Ampere generation, and for
+    float16 and bfloat16 alone.
+
+    Args:
+        device: A CUDA device, or its string form, such as ``"cuda:0"``.
+
+    Returns:
+        Whether they would run there, in float16.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    # One head and one row, of eight channels.
+    q = torch.empty(1, 1, 1, 8, dtype=torch.float16, device=str(device))
+    cuda = torch.backends.cuda
+    return bool(
+        cuda.can_use_flash_attention(
+            cuda.SDPAParams(q, q, q, None, 0.0, False, False)
+        )
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -296,12 +338,49 @@ def _cuda_memory(gpu: Any) -> _CudaMemory:
         fraction = torch.cuda.get_per_process_memory_fraction(gpu.index)
         reserved = torch.cuda.memory_reserved(gpu.index)
         allocated = torch.cuda.memory_allocated(gpu.index)
+    if _is_integrated(gpu):
+        free = max(free, _available_memory())
     return _CudaMemory(
         free=int(free),
         allowance=int(fraction * total),
         reserved=int(reserved),
         allocated=int(allocated),
     )
+
+
+def is_present(device: str) -> bool:
+    """Whether this machine has the device that ``device`` names.
+
+    Args:
+        device: A device string, such as ``"cuda:0"``.
+
+    Returns:
+        False for a GPU that is missing here, or without torch.
+    """
+    try:
+        resolve_device(device)
+    except (ImportError, RuntimeError):
+        return False
+    return True
+
+
+def _available_memory() -> int:
+    """The system's memory that a process may still take, in bytes.
+
+    Linux fills unused memory with copies of files, and gives it up when a
+    process asks for it, on an integrated GPU too. CUDA counts that memory
+    as taken. The limit of a control group is not minded, since NVIDIA's
+    driver does not charge a GPU's allocations to it.
+
+    Returns:
+        What ``/proc/meminfo`` calls available, or 0 without that file.
+    """
+    try:
+        text = pathlib.Path("/proc/meminfo").read_text(encoding="ascii")
+    except OSError:
+        return 0
+    found = re.search(r"^MemAvailable:\s*(\d+) kB$", text, re.MULTILINE)
+    return 1024 * int(found[1]) if found else 0
 
 
 def _auto() -> str:

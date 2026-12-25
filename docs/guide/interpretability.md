@@ -181,9 +181,11 @@ Custom targets have no direction (`directed=False`) and `units="custom units"`.
 Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
 {func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and
 `"gradient"`), and the gradient methods (`"gradient"`, `"integrated_gradients"`)
-all support classifiers across all six classifying backends, `LazyClassifier`,
+all support classifiers across every classifying backend, `LazyClassifier`,
 `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`,
 including Kumo upstream ECOC and `class_extension="ecoc"` past `max_classes`.
+The gradient methods do not run on EXAONE Tabular, for a regressor or a
+classifier, since it has no differentiable forward pass.
 
 Upstream multi-class extensions without a differentiable class pass (TabICL
 hierarchical past 10 classes and Causilo upstream ECOC past 10 classes) raise

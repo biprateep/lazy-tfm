@@ -73,7 +73,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _kumo_draws
 from lazy.models import _locks
 from lazy.models import _members
@@ -386,14 +385,6 @@ class KumoQuantile(
             )
         return sdm
 
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier's weights are a file of its own per size.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
-
     def _check_backend_params(self) -> None:
         # The trim is part of Kumo's regression recipe, so it follows
         # transforms as outlier_threshold="auto" does: an explicit recipe
@@ -423,7 +414,8 @@ class KumoQuantile(
         )
 
     def _after_fit(self) -> None:
-        self.n_quantiles_ = _N_QUANTILES
+        if not self._classifies():
+            self.n_quantiles_ = _N_QUANTILES
 
     def _make_group(
         self,
@@ -1124,12 +1116,7 @@ class KumoQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         extra = (
-            {
-                "ecoc": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                )
-            }
+            {"ecoc": self._uses_upstream_extension()}
             if self._classifies()
             else {}
         )

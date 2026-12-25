@@ -81,7 +81,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -306,15 +305,8 @@ class CausiloQuantile(
         return None
 
     def _after_fit(self) -> None:
-        self.n_quantiles_ = _N_QUANTILES
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier has a snapshot of its own beside the regressor.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
+        if not self._classifies():
+            self.n_quantiles_ = _N_QUANTILES
 
     def _fit_class_group(
         self,
@@ -462,11 +454,7 @@ class CausiloQuantile(
         )
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
-        if (
-            self._classifies()
-            and self.n_classes_ > self.max_classes[self.version]
-            and not self._uses_lazy_ecoc()
-        ):
+        if self._uses_upstream_extension():
             raise NotImplementedError(
                 "Causilo upstream ECOC (more than "
                 f"{self.max_classes[self.version]} classes) exposes no logits "
@@ -720,12 +708,7 @@ class CausiloQuantile(
     def _recipe(self) -> dict[str, Any]:
         recipe = self._pinned_recipe(self.version)
         extra = (
-            {
-                "ecoc": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                )
-            }
+            {"ecoc": self._uses_upstream_extension()}
             if self._classifies()
             else {}
         )

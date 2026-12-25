@@ -17,11 +17,12 @@ import numpy as np
 
 import fakes
 from lazy.models import _limix_stream
+from lazy.models import _pinned_source
 from lazy.models import limix
 
 LAZY_SEAMS = (
     "lazy.models._limix_preprocess.MemberPipeline",
-    "lazy.models._limix_source.load",
+    "lazy.models._limix_source.SOURCE.load",
     "lazy.models._limix_stream.Member",
     "lazy.models._limix_stream.load_network",
     "lazy.models._limix_stream.cache_supported",
@@ -34,7 +35,6 @@ LAZY_SEAMS = (
     "lazy.models.limix._cache_dtype",
     "lazy.models.limix._free_device_memory",
     "lazy.models.limix._release_device_memory",
-    "lazy.models.limix.LimiXBarDistribution._import_backend",
 )
 """The private lazy names that :func:`install` replaces."""
 
@@ -228,9 +228,8 @@ def _decode(network, member, cache, queries, **kwargs):
 
 
 _SOURCE = types.SimpleNamespace(
-    loading=types.ModuleType("limix_fake"),
-    source=types.SimpleNamespace(
-        commit="0" * 40, package="LimiX (fake)", origin="tests/lazy/fakes"
+    source=_pinned_source.Source(
+        "LimiX", fakes.FAKES_DIR, "0" * 40, "tests/lazy/fakes"
     ),
 )
 
@@ -251,7 +250,7 @@ def install(monkeypatch, recorder):
         LAZY_SEAMS,
         {
             "lazy.models._limix_preprocess.MemberPipeline": Pipeline,
-            "lazy.models._limix_source.load": lambda: _SOURCE,
+            "lazy.models._limix_source.SOURCE.load": lambda: _SOURCE,
             "lazy.models._limix_stream.Member": Member,
             "lazy.models._limix_stream.load_network": (
                 lambda path, device: Network()
@@ -270,9 +269,6 @@ def install(monkeypatch, recorder):
             "lazy.models.limix._cache_dtype": lambda net, **kw: None,
             "lazy.models.limix._free_device_memory": lambda net: None,
             "lazy.models.limix._release_device_memory": lambda net: None,
-            "lazy.models.limix.LimiXBarDistribution._import_backend": (
-                lambda est: _SOURCE.loading
-            ),
         },
     )
     return limix.LimiXBarDistribution

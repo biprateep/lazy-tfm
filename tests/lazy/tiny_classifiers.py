@@ -3,16 +3,22 @@
 """Small seeded classifier networks for upstream parity tests without downloads.
 
 Upstream's own code runs on them, so tests need each backend's optional
-package and torch (and LimiX's source tree for LimiX) but no hub weights.
+package and torch (and the source of LimiX and of EXAONE Tabular for theirs)
+but no hub weights.
 """
 
 import functools
+import importlib
 import json
+import re
 
 import fakes.causilo
-import limix_skip
+import numpy as np
 import pytest
+import sources
 
+from lazy.models import _exaone_engine
+from lazy.models import _exaone_source
 from lazy.models import _hub
 from lazy.models import _kumo_draws
 from lazy.models import _limix_source
@@ -363,9 +369,9 @@ def install_limix(monkeypatch, folder):
         The placeholder checkpoint path.
     """
     torch = pytest.importorskip("torch")
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
-    source = _limix_source.load()
+    source = _limix_source.SOURCE.load()
     torch.manual_seed(0)
     network = source.loading.build_model(LIMIX_TINY).eval()
     network._reg_borders = torch.linspace(-3.0, 3.0, 12)
@@ -384,6 +390,96 @@ def install_limix(monkeypatch, folder):
     no_download_but(monkeypatch, path)
     monkeypatch.setattr(_limix_stream, "load_network", load)
     return path
+
+
+def install_exaone(monkeypatch, folder):
+    """Installs seeded random EXAONE Tabular networks for both tasks.
+
+    They have one layer of each stack, at the released widths.
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture.
+        folder: A directory for the two checkpoint files.
+
+    Returns:
+        The path of each task's checkpoint, by task.
+    """
+    if not sources.present(_exaone_source.SOURCE):
+        pytest.skip("needs EXAONE Tabular's source")
+    safetensors = pytest.importorskip("safetensors.numpy")
+    upstream = _exaone_source.SOURCE.load().checkpoint
+    monkeypatch.setattr(
+        upstream,
+        "_make_blocks",
+        functools.partial(upstream._make_blocks, layers=1, context_layers=1),
+    )
+    layers = dict.fromkeys(["column_layers", "row_layers", "context_layers"], 1)
+    monkeypatch.setattr(
+        upstream,
+        "_FIXED",
+        upstream._FIXED | {name: (0, count) for name, count in layers.items()},
+    )
+    paths = {}
+    for task, table in (
+        ("classification", "_ROLES"),
+        ("regression", "_REGRESSION_ROLES"),
+    ):
+        roles = {
+            role: shape
+            for role, shape in getattr(upstream, table).items()
+            if not re.match(r"(column|row|context)/[1-9]", role)
+        }
+        monkeypatch.setattr(upstream, table, roles)
+        rng = np.random.default_rng(0)
+        paths[task] = folder / f"exaone-tabular-tiny-{task}.safetensors"
+        safetensors.save_file(
+            {
+                role: rng.normal(
+                    scale=shape[-1] ** -0.5 if len(shape) > 1 else 1.0,
+                    size=shape,
+                ).astype(np.float32)
+                for role, shape in roles.items()
+            },
+            paths[task],
+        )
+    no_download_but(monkeypatch, None)
+    monkeypatch.setattr(
+        _hub.Checkpoint,
+        "download",
+        lambda checkpoint, **kwargs: paths[checkpoint.task],
+    )
+    return paths
+
+
+def upstream_exaone(monkeypatch, engine, *, seed):
+    """EXAONE Tabular's own ensemble, its Base preset, on a CPU.
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture.
+        engine: The ``_exaone_engine.Engine`` whose network it runs.
+        seed: The seed of the members' draws.
+
+    Returns:
+        An unfitted ``EnsemblePredictor`` of one group: ``fit(X, y,
+        categorical)``, then ``predict(X)``.
+    """
+    upstream = _exaone_source.SOURCE.load()
+    ensemble = importlib.import_module("exaonetabular._inference.ensemble")
+    peak = importlib.import_module("exaonetabular._inference.planning.peak")
+    # Upstream's planner asks a CUDA device for its multiprocessors.
+    monkeypatch.setattr(peak, "_facts", lambda device: (1, 0))
+    bundle = engine._owner.bundle
+    predictor = ensemble.EnsemblePredictor(
+        bundle,
+        "cpu",
+        upstream.predictor.PredictorConfig(
+            seed=seed, members=4, high_precision=True
+        ),
+        n_groups=1,
+    )
+    for group in predictor.groups:
+        _exaone_engine._plan_for_a_cpu(group)
+    return predictor
 
 
 def install_tabpfn(monkeypatch, folder):

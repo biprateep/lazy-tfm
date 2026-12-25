@@ -45,6 +45,12 @@ RECORDED_PARAMS: dict[str, dict[str, Any]] = {
         "device": "cpu",
         "progress": False,
     },
+    "exaone": {
+        "n_estimators": 4,
+        "random_state": 42,
+        "device": "cpu",
+        "progress": False,
+    },
     "kumo": {
         "version": "v1-small",
         "n_estimators": 5,
@@ -94,6 +100,8 @@ its defaults but for two members (one of each of its recipe's pipelines), and
 Kumo Tabular later still, at its small size with five members, the fewest its
 trimmed mean drops one from each tail of, and Causilo at its CPU-friendly
 version 1.0 with four members, one per normalization its ensemble cycles.
+EXAONE Tabular has its defaults but for four members, one round of its cycle of
+transforms.
 """
 
 THREADS = 4

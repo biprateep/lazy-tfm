@@ -487,7 +487,7 @@ def _interface_table() -> list[str]:
             key=lambda checkpoint: checkpoint.size_bytes,
         )
         weights = _size_note(checkpoints[0])
-        if len(checkpoints) > 1:
+        if _size_note(checkpoints[-1]) != weights:
             weights = (
                 f"{_size_note(checkpoints[0], approximate=False)} – "
                 f"{_size_note(checkpoints[-1], approximate=False)}"

@@ -10,16 +10,17 @@ import pickle
 import random
 import warnings
 
-import limix_skip
 import numpy as np
 import pytest
+import sources
 
 from lazy.models import _limix_preprocess
 from lazy.models import _limix_source
+from lazy.models import _pinned_source
 from lazy.models import _transforms
 
 needs_limix = pytest.mark.skipif(
-    not limix_skip.source_present(),
+    not sources.present(_limix_source.SOURCE),
     reason="needs LimiX's source ($LAZY_LIMIX_SRC)",
 )
 
@@ -71,8 +72,8 @@ def test_the_recipe_and_the_native_names_are_pipelines():
 def test_the_pinned_recipe_is_upstreams_config():
     # LimiX-2's first regression recipe, which commit 8f03878 kept under
     # this name when it made another one the default.
-    root = _limix_source.locate().root
-    package = _limix_source._subtrees(root)["model"].parents[1]
+    root = _limix_source.SOURCE.locate().root
+    package = _limix_source.SOURCE.packages(root)["model"].parents[1]
     config = package / "config" / "reg_default_noretrieval_v2_lagacy.json"
     if not config.exists():
         pytest.skip("this LimiX source has no ldm_limix/config/")
@@ -94,7 +95,7 @@ def test_the_pinned_recipe_is_upstreams_config():
             "retrieval_config",
         }
         assert not pipeline["retrieval_config"]["use_retrieval"]
-    preprocess = _limix_source.load().preprocess
+    preprocess = _limix_source.SOURCE.load().preprocess
     default = (
         inspect.signature(preprocess.CategoricalFeatureEncoder.__init__)
         .parameters["onehot_size_fallback"]
@@ -105,7 +106,7 @@ def test_the_pinned_recipe_is_upstreams_config():
 
 def _upstream_predictor_defaults(root):
     """LimiXPredictor's keyword defaults and ``self.x = constant`` lines."""
-    inference = _limix_source._subtrees(root)["inference"]
+    inference = _limix_source.SOURCE.packages(root)["inference"]
     source = (inference / "predictor.py").read_text()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ClassDef) and node.name == "LimiXPredictor":
@@ -133,7 +134,7 @@ def _upstream_predictor_defaults(root):
 
 @needs_limix
 def test_the_pinned_predictor_settings_are_upstreams():
-    defaults = _upstream_predictor_defaults(_limix_source.locate().root)
+    defaults = _upstream_predictor_defaults(_limix_source.SOURCE.locate().root)
     recipe = _limix_preprocess.RECIPE
     assert defaults["softmax_temperature"] == recipe.softmax_temperature
     assert defaults["self.preprocess_num"] == recipe.seeds_per_member
@@ -464,7 +465,7 @@ def test_a_column_constant_apart_from_missing_values_is_dropped():
     the cached context) would see other queries in the chunk.
     """
     torch = pytest.importorskip("torch")
-    _limix_source.load()
+    _limix_source.SOURCE.load()
     encoders = importlib.import_module("lazy.models._limix_ext.model.encoders")
     rng = np.random.default_rng(0)
     context = np.c_[rng.normal(size=50), np.full(50, 5.0)]
@@ -512,11 +513,11 @@ def test_the_shuffle_is_seeded(features):
 
 @needs_limix
 def test_the_pinned_manifest_is_that_of_the_pinned_commit():
-    source = _limix_source.locate(download=False)
-    if source.commit != _limix_source.LIMIX_COMMIT:
+    source = _limix_source.SOURCE.locate(download=False)
+    if source.commit != _limix_source.SOURCE.commit:
         pytest.skip(f"the LimiX source is at {source.commit}")
-    files = _limix_source._files(source.root)
-    assert _limix_source._manifest(files) == _limix_source.LIMIX_MANIFEST
+    files = _limix_source.SOURCE.files(source.root)
+    assert _pinned_source.manifest_of(files) == _limix_source.SOURCE.manifest
 
 
 def _categorical_table(n_ctx=80, n_q=10, *, seed=0):
@@ -548,7 +549,7 @@ def test_auto_quantile_encodes_common_categories_as_upstream():
         "auto_quantile", seeds, shuffle=False
     ).fit(ctx, categorical=cat)
     # Upstream fits on combined context+query using len(y) as context size.
-    preprocess = _limix_source.load().preprocess
+    preprocess = _limix_source.SOURCE.load().preprocess
     reb = preprocess.RebalanceFeatureDistribution(
         **_limix_preprocess.PIPELINES["auto_quantile"], enable_parallel=False
     )
@@ -614,7 +615,7 @@ def test_onehot_tokens_encode_categories_row_independently(token):
     assert out_ctx.shape[1] == pipe.n_features_out_ == expected_width
     assert np.isfinite(out_ctx).all()
     assert np.isfinite(out_q).all()
-    preprocess = _limix_source.load().preprocess
+    preprocess = _limix_source.SOURCE.load().preprocess
     reb = preprocess.RebalanceFeatureDistribution(
         **_limix_preprocess.PIPELINES[token], enable_parallel=False
     )

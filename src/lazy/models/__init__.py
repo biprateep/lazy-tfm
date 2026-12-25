@@ -37,6 +37,7 @@ from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
 from lazy.models._members import ContextRecord
+from lazy.models._pinned_source import SourceWarning
 from lazy.models._pool_weights import optimize_weights
 from lazy.models._pool_weights import WeightOptimizationResult
 from lazy.models._quantile_head import GridCoverageWarning
@@ -49,6 +50,7 @@ from lazy.models._weights import set_model_cache
 from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
+from lazy.models.exaone import EXAONEQuantile
 from lazy.models.kumo import KumoQuantile
 from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
@@ -71,6 +73,7 @@ __all__ = [
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
     "ESTIMATORS",
+    "EXAONEQuantile",
     "EnsembleSizeWarning",
     "GridCoverageWarning",
     "KumoQuantile",
@@ -83,6 +86,7 @@ __all__ = [
     "ModelCapabilities",
     "PerformanceWarning",
     "QuantileHead",
+    "SourceWarning",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

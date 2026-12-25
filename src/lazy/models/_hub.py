@@ -606,6 +606,16 @@ _KUMO_LICENSE = (
     "https://huggingface.co/nvidia/Kumo-Tabular."
 )
 
+# One license covers all of EXAONE Tabular's weights.
+_EXAONE_LICENSE = (
+    "EXAONE Tabular 1.5 weights are released by LG AI Research under the "
+    "EXAONE AI Model License Agreement 1.2 - NC, which allows only research "
+    "and education: commercial use of the model, of a modified model or of "
+    "its outputs needs a separate license, and a publication must cite the "
+    "model's name and version. Read it at "
+    "https://huggingface.co/LG-AI-Research/EXAONE-Tabular before use."
+)
+
 # The files of a Causilo repository that hold its regressor and its classifier;
 # each snapshot entry fetches one head's weights beside LICENSE.
 _CAUSILO_FILES = (
@@ -722,6 +732,78 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Nums AI Model License, non-commercial",
             gpu="recommended",
             cpu="≤1,000 rows",
+            task="classification",
+        ),
+        # EXAONE Tabular 1.5's four files, a regressor and a classifier for
+        # each of upstream's two presets, Base ("default") and Fast.
+        Checkpoint(
+            backend="exaone",
+            version="v1.5",
+            repo_id="LG-AI-Research/EXAONE-Tabular",
+            package="exaonetabular",
+            commercial_use=False,
+            filename="v1.5/exaone-tabular-regressor-v1.5_default.safetensors",
+            revision="cc9242c2aaec27ebe0aea5cf6016260bd4e976a3",
+            license_note=_EXAONE_LICENSE,
+            size_note="~870 MB.",
+            display_name="EXAONE Tabular 1.5",
+            parameters=217_266_135,
+            size_bytes=869_120_172,
+            license_name="EXAONE, non-commercial",
+            gpu="recommended",
+            cpu="no",
+        ),
+        Checkpoint(
+            backend="exaone",
+            version="v1.5",
+            repo_id="LG-AI-Research/EXAONE-Tabular",
+            package="exaonetabular",
+            commercial_use=False,
+            filename="v1.5/exaone-tabular-classifier-v1.5_default.safetensors",
+            revision="cc9242c2aaec27ebe0aea5cf6016260bd4e976a3",
+            license_note=_EXAONE_LICENSE,
+            size_note="~870 MB.",
+            display_name="EXAONE Tabular 1.5",
+            parameters=216_263_930,
+            size_bytes=865_111_360,
+            license_name="EXAONE, non-commercial",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
+        ),
+        Checkpoint(
+            backend="exaone",
+            version="v1.5-fast",
+            repo_id="LG-AI-Research/EXAONE-Tabular",
+            package="exaonetabular",
+            commercial_use=False,
+            filename="v1.5/exaone-tabular-regressor-v1.5_fast.safetensors",
+            revision="cc9242c2aaec27ebe0aea5cf6016260bd4e976a3",
+            license_note=_EXAONE_LICENSE,
+            size_note="~870 MB.",
+            display_name="EXAONE Tabular 1.5 Fast",
+            parameters=217_266_135,
+            size_bytes=869_120_172,
+            license_name="EXAONE, non-commercial",
+            gpu="recommended",
+            cpu="no",
+        ),
+        Checkpoint(
+            backend="exaone",
+            version="v1.5-fast",
+            repo_id="LG-AI-Research/EXAONE-Tabular",
+            package="exaonetabular",
+            commercial_use=False,
+            filename="v1.5/exaone-tabular-classifier-v1.5_fast.safetensors",
+            revision="cc9242c2aaec27ebe0aea5cf6016260bd4e976a3",
+            license_note=_EXAONE_LICENSE,
+            size_note="~870 MB.",
+            display_name="EXAONE Tabular 1.5 Fast",
+            parameters=216_263_930,
+            size_bytes=865_111_360,
+            license_name="EXAONE, non-commercial",
+            gpu="recommended",
+            cpu="no",
             task="classification",
         ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
@@ -1207,6 +1289,7 @@ points at.
 
 DEFAULT_VERSIONS: dict[str, str] = {
     "causilo": "v1.5",
+    "exaone": "v1.5",
     "kumo": "v1-large",
     "limix": "v2",
     "tabfm": "v1.0",
@@ -1700,7 +1783,9 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['causilo:v1.0', 'causilo:v1.0:classifier', 'causilo:v1.5',
-         'causilo:v1.5:classifier', 'kumo:v1-large',
+         'causilo:v1.5:classifier', 'exaone:v1.5',
+         'exaone:v1.5-fast', 'exaone:v1.5-fast:classifier',
+         'exaone:v1.5:classifier', 'kumo:v1-large',
          'kumo:v1-large:classifier', 'kumo:v1-medium',
          'kumo:v1-medium:classifier', 'kumo:v1-small',
          'kumo:v1-small:classifier', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1',

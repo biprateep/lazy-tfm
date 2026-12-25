@@ -4,11 +4,12 @@
 
 lazy runs each upstream classifier at its own recipe; here its
 ``predict_proba`` is checked against upstream's classifiers (TabPFN, TabICL,
-TabFM, Causilo, Kumo Tabular, and LimiX-2) with the same members, seed and
-rows. Most tests run upstream's code on a small seeded random network of the
-release's architecture, which needs the package and torch (plus LimiX's source
-tree for LimiX) but no download; those marked ``checkpoint`` load the pinned
-weights, on the CPU, and run only with ``LAZY_RUN_CHECKPOINT_TESTS=1``.
+TabFM, Causilo, Kumo Tabular, LimiX-2 and EXAONE Tabular) with the same
+members, seed and rows. Most tests run upstream's code on a small seeded random
+network of the release's architecture, which needs the package and torch (plus
+the source tree of LimiX and of EXAONE Tabular for theirs) but no download;
+those marked ``checkpoint`` load the pinned weights, on the CPU, and run only
+with ``LAZY_RUN_CHECKPOINT_TESTS=1``.
 """
 
 import collections
@@ -20,9 +21,9 @@ import json
 import pickle
 import sys
 
-import limix_skip
 import numpy as np
 import pytest
+import sources
 import tiny_classifiers
 
 import lazy
@@ -30,6 +31,7 @@ from lazy import _compat
 from lazy import _warnings
 from lazy import testing
 from lazy.models import _differentiable
+from lazy.models import _exaone_source
 from lazy.models import _hub
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
@@ -1343,9 +1345,9 @@ def test_limix_matches_upstream_limix_predictor_on_shifted_features(
 ):
     """Confirms upstream's context MinMaxScaler runs on unscaled features."""
     torch = pytest.importorskip("torch")
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
-    limix_root = _limix_source.locate(download=False).root
+    limix_root = _limix_source.SOURCE.locate(download=False).root
     config_path = (
         limix_root
         / "ldm_limix"
@@ -1430,6 +1432,65 @@ def test_limix_pickle_and_constant_bag_succeed(limix_network):
 def test_limix_regression_is_unchanged(limix_network):
     del limix_network
     _assert_regression_bitwise(lazy.LimiXBarDistribution, kv_cache=True)
+
+
+# -- EXAONE Tabular --------------------------------------------------------
+
+
+@pytest.fixture
+def exaone_networks(monkeypatch, tmp_path):
+    """Seeded random EXAONE Tabular networks for both tasks."""
+    return tiny_classifiers.install_exaone(monkeypatch, tmp_path)
+
+
+def _assert_classifies_as_upstreams_exaone(monkeypatch, n_classes, kv_cache):
+    """Four members of the default recipe are upstream's Base preset of four."""
+    X, labels = _classes(110, n_classes)
+    # Upstream reads the numbers in float32.
+    X = X.astype(np.float32)
+    model = lazy.EXAONEQuantile(
+        n_estimators=4,
+        kv_cache=kv_cache,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:90], labels[:90])
+    upstream = tiny_classifiers.upstream_exaone(
+        monkeypatch, model._network(), seed=model.member_groups_[0].seed
+    )
+    upstream.fit(X[:90], labels[:90], np.zeros(X.shape[1], dtype=bool))
+    np.testing.assert_allclose(
+        model.predict_proba(X[90:]),
+        upstream.predict(X[90:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+
+
+@pytest.mark.parametrize("kv_cache", [True, False])
+@pytest.mark.parametrize("n_classes", [3, 13])
+def test_exaone_classifies_as_upstreams_ensemble(
+    monkeypatch, exaone_networks, n_classes, kv_cache
+):
+    del exaone_networks
+    _assert_classifies_as_upstreams_exaone(monkeypatch, n_classes, kv_cache)
+
+
+def test_exaone_pickle_and_constant_bag_succeed(exaone_networks):
+    del exaone_networks
+    model = _assert_constant_bag_and_pickle(lazy.EXAONEQuantile)
+    assert all(handle.context is None for handle in model.handles_)
+
+
+def test_exaones_class_api_check_passes_on_upstreams_code(exaone_networks):
+    del exaone_networks
+    testing.backend_checks("exaone", n_estimators=2)["class_api"]()
+
+
+def test_exaone_caches_regressor_and_classifier_separately(exaone_networks):
+    del exaone_networks
+    _assert_regression_bitwise(lazy.EXAONEQuantile)
+    assert len(_weights._NETWORKS) == 2
 
 
 # -- Real-weight CPU parity checks -----------------------------------------
@@ -1519,7 +1580,7 @@ def test_kumo_checkpoint_predicts_as_upstreams_network(n_classes):
 
 @pytest.mark.checkpoint
 def test_limix_checkpoint_cached_matches_uncached_and_upstream_forward():
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
     X, labels = _classes(40, 3)
     uncached = lazy.LimiXBarDistribution(
@@ -1549,4 +1610,16 @@ def test_limix_checkpoint_cached_matches_uncached_and_upstream_forward():
         uncached.predict_proba(X[30:]),
         rtol=0,
         atol=3e-5,
+    )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("n_classes", [3, 13])
+def test_exaone_checkpoint_predicts_as_upstreams_ensemble(
+    monkeypatch, n_classes
+):
+    if not sources.present(_exaone_source.SOURCE):
+        pytest.skip("needs EXAONE Tabular's source")
+    _assert_classifies_as_upstreams_exaone(
+        monkeypatch, n_classes, kv_cache=True
     )

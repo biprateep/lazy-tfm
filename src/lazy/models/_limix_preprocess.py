@@ -68,8 +68,8 @@ class Recipe:
     """LimiX-2's own regression recipe, written out here rather than read.
 
     Every setting of upstream's ``LimiXPredictor`` that shapes a regression
-    prediction under ``transforms="auto"``, copied from LimiX at
-    :data:`lazy.models._limix_source.LIMIX_COMMIT`: the ensemble from
+    prediction under ``transforms="auto"``, copied from LimiX at the commit
+    of :data:`lazy.models._limix_source.SOURCE`: the ensemble from
     ``ldm_limix/config/reg_default_noretrieval_v2_lagacy.json`` and the rest
     from ``ldm_limix/inference/v2_0/predictor.py`` and
     ``CategoricalFeatureEncoder`` in ``preprocess.py``. A different upstream
@@ -312,7 +312,7 @@ class MemberPipeline:
                 context, or if ``categorical`` does not match the feature
                 count.
         """
-        preprocess = _limix_source.load().preprocess
+        preprocess = _limix_source.SOURCE.load().preprocess
         # Upstream's rule -- drop a constant column, and an all-missing one
         # -- on the context, with missing values ignored: the network fills
         # them with the context mean, so a column constant apart from them is
@@ -437,8 +437,8 @@ class MemberPipeline:
     ) -> _typing.FloatArray:
         """Applies the fitted upstream ``CategoricalFeatureEncoder`` if any.
 
-        Mirrors upstream's ``fit_transform`` output at
-        :data:`lazy.models._limix_source.LIMIX_COMMIT` using its fitted
+        Mirrors upstream's ``fit_transform`` output at the commit of
+        :data:`lazy.models._limix_source.SOURCE` using its fitted
         ``transformer`` and ``category_mappings`` attributes, since upstream
         provides no standalone ``transform`` method.
         """

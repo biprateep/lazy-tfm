@@ -364,7 +364,7 @@ def test_capabilities_import_and_build_without_optional_heavy_packages():
         "heavy = {\n"
         "    'torch', 'huggingface_hub', 'transformers',\n"
         "    'tabpfn', 'tabicl', 'structured_data_models',\n"
-        "    'causilo', 'tabfm',\n"
+        "    'causilo', 'tabfm', 'exaonetabular',\n"
         "}\n"
         "loaded = heavy & set(sys.modules)\n"
         "assert not loaded, sorted(loaded)\n"

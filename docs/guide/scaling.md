@@ -101,7 +101,9 @@ representations instead and re-runs its in-context layers. TabFM uses its
 streaming prefill/decode path, which needs the repository build (see
 {doc}`../installation`) and otherwise falls back with a
 {class}`~lazy.models.PerformanceWarning`. Since TabFM fits and prefills inside
-every `predict` call, the cache serves the chunks of that call.
+every `predict` call, the cache serves the chunks of that call. EXAONE Tabular
+keeps its caches in the memory of the host, and copies them to the GPU layer
+by layer as it predicts.
 
 ## Bagging
 
@@ -188,8 +190,8 @@ unless `ignore_pretraining_limits=True` or a `bag_size` keeps every bag within
 that limit, and `lazy` warns at `fit` when it finds no GPU for TabPFN-3.5.
 TabICLv2 fits on 1,000 rows and predicts 1,000 in 7 s on a CPU (in the table above),
 and Kumo Tabular Small (`version="v1-small"`, 28 M parameters) is small
-enough for a CPU, while LimiX-2, TabFM and Kumo Tabular's Medium and Large
-need a GPU.
+enough for a CPU, while LimiX-2, TabFM, EXAONE Tabular and Kumo Tabular's
+Medium and Large need a GPU.
 {doc}`choosing` describes which model to use on each.
 
 ## Measurement setup

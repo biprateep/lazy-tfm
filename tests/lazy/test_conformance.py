@@ -255,6 +255,50 @@ def test_unpickling_onto_a_named_device_the_model_cannot_use_is_an_error(
         pickle.loads(saved)
 
 
+class _OnlyCUDA(standins.HistogramStandIn):
+    def _device_problem(self, device):
+        return None if device.startswith("cuda") else "it needs CUDA"
+
+
+@pytest.mark.parametrize("device", ["cpu", "CPU"])
+def test_a_model_on_a_named_cpu_unpickles_without_a_check_of_the_device(
+    data, device
+):
+    """As it fits: no backend is asked whether it can run on a CPU."""
+    X, z, _ = data
+    model = _OnlyCUDA(device=device).fit(X, z)
+    assert pickle.loads(pickle.dumps(model)).device_ == "cpu"
+
+
+class _HalfPrecisionBrokenLater(standins.HistogramStandIn):
+    broken = False
+
+    def _mixed_precision_problem(self, device):
+        return "it broke" if self.broken else None
+
+
+def test_unpickling_onto_a_gpu_without_the_reduced_precision_uses_float32(
+    data, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    X, z, _ = data
+    model = _HalfPrecisionBrokenLater(device="cuda:0").fit(X, z)
+    assert model.mixed_precision_ is True
+    saved = pickle.dumps(model)
+    monkeypatch.setattr(_HalfPrecisionBrokenLater, "broken", True)
+    with pytest.warns(lazy.PerformanceWarning, match="float32.*it broke"):
+        restored = pickle.loads(saved)
+    assert restored.mixed_precision_ is False
+    assert restored.provenance_["mixed_precision"] is False
+    # A machine without the GPU cannot tell what it lacks.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.PerformanceWarning)
+        assert pickle.loads(saved).mixed_precision_ is True
+
+
 def test_the_cpu_warning_suggests_every_cpu_friendly_declaration(data, no_gpu):
     expected = set()
     for name, cls in lazy.ESTIMATORS.items():
@@ -697,6 +741,11 @@ def _limix_caches(model):
     return caches
 
 
+def _exaone_caches(model):
+    states = [handle.fitted for handle in model.handles_]
+    return [state if state and state.cached else None for state in states]
+
+
 def _tabicl_caches(model):
     caches = []
     for handle in model.handles_:
@@ -706,6 +755,7 @@ def _tabicl_caches(model):
 
 _CACHES = {
     "causilo": lambda model: [handle.regressor for handle in model.handles_],
+    "exaone": _exaone_caches,
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
     "tabicl": _tabicl_caches,
@@ -1029,7 +1079,7 @@ class _Hooked(standins.HistogramStandIn):
         self.calls_ = [("before", hasattr(self, "random_state_"), len(y))]
 
     def _check_backend_params(self):
-        self.calls_.append(("check",))
+        self.calls_ = [*getattr(self, "calls_", []), ("check",)]
 
     def _after_fit(self):
         self.calls_.append(("after", "groups" in self.provenance_))
@@ -1059,6 +1109,12 @@ def test_the_fit_hooks_bracket_the_fit(data):
         ("check",),
         ("after", True),
     ]
+
+
+def test_a_fit_to_classes_ends_in_the_after_fit_hook(data):
+    X, z, _ = data
+    model = _Hooked().fit(X, np.where(z > np.median(z), "high", "low"))
+    assert model.calls_ == [("check",), ("after", True)]
 
 
 def test_a_memoized_network_is_kept_until_its_key_changes(monkeypatch, data):

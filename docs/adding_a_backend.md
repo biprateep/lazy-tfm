@@ -33,14 +33,16 @@ that falls short of this.
 
 `kv_cache_rtol` (default `1e-5`) sets how closely
 cached and uncached outputs agree on a CPU in conformance checks (`1e-4` for
-TabPFN, TabICL, TabFM, LimiX-2 and Causilo; `1e-3` for Kumo Tabular); under
-mixed precision on a GPU they agree to that precision's rounding instead.
+TabPFN, TabICL, TabFM, LimiX-2, Causilo and EXAONE Tabular; `1e-3` for Kumo
+Tabular); under mixed precision on a GPU they agree to that precision's
+rounding instead.
 
 The backend also names its upstream package and pins its recipe as class
 attributes. `upstream_package` is the package that `_import_backend` imports,
 naming the pip extra when it is missing; a backend whose package needs more
 than an import overrides `_import_backend` (Kumo Tabular checks that the
-`sdm` it found is NVIDIA's, and LimiX loads its downloaded source). `recipes`
+`sdm` it found is NVIDIA's). A model whose code is not on PyPI names its
+`pinned_source` instead ([below](#code-that-is-not-on-pypi)). `recipes`
 maps each version to its recipe: every upstream setting that changes a
 prediction, read from upstream for that checkpoint, so that an upgrade of the
 package cannot change it. `_pinned_recipe(version)` returns it read-only. The
@@ -63,9 +65,10 @@ which can be any object: the base class keeps it in `handles_` and passes it
 back, unchanged, to `_predict_group` for every chunk of queries. A fit may
 also set fitted attributes of its own (TabPFN records its bucket borders,
 TabFM resolves its bins and its inference path), lower `kv_cache_` to the mode
-that actually ran, and add keys to `provenance_`. It may not change the
-members, their rows or their seeds, which the base class has already planned
-and recorded.
+that actually ran, and add keys to `provenance_`. A backend whose caches do not
+fit in memory calls `_go_uncached`, which turns them off with a warning. A fit
+may not change the members, their rows or their seeds, which the base class has
+already planned and recorded.
 
 A categorical column reaches `_fit_group` and `_predict_group` as its codes,
 0 to k - 1, with NaN for a missing category; the scaffolded transforms and the
@@ -79,9 +82,10 @@ the codes as numbers. Every backend declares one or the other.
 What a backend must do around the whole fit goes in
 `_before_fit`, which runs once the package is imported and before any
 parameter is validated (TabFM clips the context targets to its bins' support
-there), and `_after_fit`, which runs once the fit has succeeded and
-`provenance_` is checked (LimiX records each member's pipeline there), rather
-than in an override of `_fit`. Backend-specific parameter validation goes in
+there), and `_after_fit`, which runs once a fit of either task has succeeded
+and `provenance_` is set (LimiX records each member's pipeline there), rather
+than in an override of `_fit` or `_fit_classes`. Backend-specific parameter
+validation goes in
 `_check_backend_params`, which runs after uniform parameter validation and
 before the checkpoint loads for either task (and may record resolved parameters
 as fitted attributes); regression-only resolution runs right after it in
@@ -295,11 +299,11 @@ def _rebuild_caches(self):
         self._record_missing(handle)
 ```
 
-TabICL, Kumo Tabular, LimiX-2 and Causilo implement both hooks. A backend whose
-handles hold no cache keeps the defaults, which pickle a handle whole and
-rebuild nothing. TabPFN's regressors still pickle their caches.
-`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds
-its caches.
+TabICL, Kumo Tabular, LimiX-2, Causilo and EXAONE Tabular implement both hooks.
+A backend whose handles hold no cache keeps the defaults, which pickle a handle
+whole and rebuild nothing. TabPFN's regressors still pickle their caches.
+`copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds its
+caches.
 
 The base class resolves `device` into `device_` (`"cpu"`, `"cuda"`, `"cuda:<index>"` or
 `"mps"`) before the checkpoint is loaded, and sets `mixed_precision_` only on
@@ -310,7 +314,9 @@ A backend whose model or settings cannot run on a device overrides
 which writes wrong products into strided views). The base class then runs the
 model on the CPU with a warning under `device="auto"`, and raises a
 `ValueError` before the checkpoint is loaded when the device was named
-outright.
+outright. Likewise, `_mixed_precision_problem(device)` returns what the reduced
+precision of a backend lacks on a GPU (FlashAttention, for EXAONE Tabular), and
+the base class then warns and leaves `mixed_precision_` unset.
 
 A backend runs on CUDA, on an Apple GPU (MPS) and on the CPU, and these rules
 keep it there:
@@ -376,7 +382,7 @@ The
 classmethod `prefetch` fetches what the
 model needs beside its weights, and {func}`~lazy.models.download_checkpoint` and
 {func}`~lazy.models.is_cached` call it, so that a job on a cluster can find
-everything in the cache (LimiX downloads its source, which is not on PyPI).
+everything in the cache. The default fetches the backend's `pinned_source`.
 `clear_upstream_caches` empties the caches the upstream package keeps of its
 own, and {func}`~lazy.models.clear_model_cache` calls it (TabPFN keeps the last
 checkpoint it read in memory).
@@ -385,7 +391,24 @@ checkpoint it read in memory).
 cannot, and `lazy setup` runs it for every backend, or for those named on its
 command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
-its repository build, and LimiX downloads its source).
+its repository build). The default downloads the backend's `pinned_source`.
+
+### Code that is not on PyPI
+
+PyPI refuses a package that depends on a Git URL, so an extra cannot install a
+model whose code is only in a repository. Such a backend describes the
+repository in a `PinnedSource` (`src/lazy/models/_pinned_source.py`) and sets
+it as its `pinned_source`; `src/lazy/models/_exaone_source.py` is the shortest
+example to follow. A `PinnedSource` names the commit the backend was validated
+on, the packages the backend runs with a hash of their files, and an `importer`
+that imports them and returns the modules the backend uses.
+
+The base class then finds the code on first use: in a checkout that an
+environment variable names, in an installed copy, or in lazy's own cache, into
+which it downloads the commit's archive. It checks the hash of a downloaded
+copy before running it, warns when any other copy is at another commit, and
+records in `provenance_` where the code came from. The extra lists only the
+code's dependencies.
 
 ## Classes
 

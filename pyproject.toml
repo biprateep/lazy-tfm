@@ -44,8 +44,8 @@ dependencies = [
 "Bug Tracker" = "https://github.com/biprateep/lazy-tfm/issues"
 "Changelog" = "https://github.com/biprateep/lazy-tfm/blob/main/CHANGELOG.md"
 
-# `lazy setup` installs what PyPI cannot: TabFM's repository build and LimiX's
-# source (see src/lazy/_cli.py).
+# `lazy setup` installs what PyPI cannot: TabFM's repository build and the
+# source of LimiX and of EXAONE Tabular (see src/lazy/_cli.py).
 [project.scripts]
 lazy = "lazy._cli:main"
 
@@ -83,9 +83,16 @@ kumo = [
 causilo = [
     "causilo>=1.5.1,<1.6", # Nums AI's package holding Causilo
 ]
+exaone = [
+    # EXAONE Tabular's code is downloaded at a pinned commit, not installed
+    # (see lazy.models._pinned_source). These are its dependencies that lazy
+    # does not have already.
+    "torch>=2.9.1",
+    "psutil>=5.9",
+]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
-    # lazy.models._limix_source). These are the dependencies of the two
+    # lazy.models._pinned_source). These are the dependencies of the two
     # subtrees of it the backend loads. LimiX's network also imports triton,
     # which comes with torch on Linux only; without it, lazy gives the
     # import a stand-in (_limix_source._triton).
@@ -130,7 +137,7 @@ qp = [
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
 # whose package's own licence restricts commercial use.
 all = [
-    "lazy-tfm[causilo,encoders,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn,tfc-t0]",
+    "lazy-tfm[causilo,encoders,exaone,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn,tfc-t0]",
 ]
 
 # PEP 735 groups: development tooling, never published in the wheel metadata.

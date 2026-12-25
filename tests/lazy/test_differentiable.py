@@ -264,15 +264,10 @@ def test_a_torch_mixture_weights_its_parts():
     np.testing.assert_allclose(mixture.log_prob([0.5]).numpy(), [expected])
 
 
-def _fit(**params):
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(30, 2))
-    model = standins.HistogramStandIn(n_estimators=2, progress=False, **params)
-    return model.fit(X, X[:, 0]), X
-
-
 def test_a_backend_without_the_pass_says_so():
-    model, X = _fit(transforms=("none",))
+    X = np.random.default_rng(0).normal(size=(30, 2))
+    model = standins.HistogramStandIn(n_estimators=2, progress=False)
+    model.fit(X, X[:, 0])
     tensor = torch.tensor(X)
     with pytest.raises(NotImplementedError, match="no differentiable"):
         model._differentiable_density(tensor, tensor, X[:, 0])
@@ -381,11 +376,18 @@ def test_the_soft_clip_gives_a_tensor_what_it_gives_an_array():
     assert point.grad[:, 2].tolist() == [1.0, 1.0]
 
 
-def test_a_context_of_another_size_is_refused():
-    model, X = _fit(transforms=("none",))
-    tensor = torch.tensor(X)
+def test_a_context_of_another_size_is_refused(monkeypatch):
+    model, X, y, X_test = _fake(
+        "tabpfn",
+        monkeypatch,
+        version="v3",
+        transforms=("none",),
+        outlier_threshold=None,
+    )
     with pytest.raises(ValueError, match="n_context_"):
-        model._differentiable_density(tensor, tensor[:10], X[:10, 0])
+        model._differentiable_density(
+            torch.tensor(X_test), torch.tensor(X[:10]), y[:10]
+        )
 
 
 def test_torch_quantiles_have_the_log_density_of_their_numpy_twin():

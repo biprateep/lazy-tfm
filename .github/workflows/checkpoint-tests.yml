@@ -1,6 +1,7 @@
 # On-request checkpoint tests and golden recording on CPU; see CONTRIBUTING.md
 # for usage, matrix parts, and durations. Nothing runs on a schedule, and
-# downloads are anonymous from Hugging Face (~11 GB across all checkpoints).
+# downloads are anonymous from Hugging Face (~20 GB across all checkpoints of
+# the backends).
 
 name: Checkpoint tests
 
@@ -13,6 +14,7 @@ on:
         options:
           - all
           - causilo
+          - exaone
           - kumo
           - limix
           - tabfm
@@ -61,7 +63,15 @@ jobs:
         import json
         import os
 
-        BACKENDS = ["causilo", "kumo", "limix", "tabfm", "tabicl", "tabpfn"]
+        BACKENDS = [
+            "causilo",
+            "exaone",
+            "kumo",
+            "limix",
+            "tabfm",
+            "tabicl",
+            "tabpfn",
+        ]
 
         record = os.environ["RECORD"].strip()
         select = os.environ["SELECT"].strip()
@@ -145,6 +155,11 @@ jobs:
     - name: Install the locked backend packages
       if: runner.os != 'Linux'
       run: uv sync --locked --all-extras --python 3.12
+    # PyPI has neither LimiX's code nor EXAONE Tabular's, and the tests that
+    # need it skip where it is missing.
+    - name: Download the code that is not on PyPI
+      if: env.RECORD == ''
+      run: uv run --no-sync lazy setup
     - name: Run the checkpoint tests
       if: env.RECORD == ''
       run: |
@@ -171,10 +186,6 @@ jobs:
               done
               exclude_expr="${exclude_expr:+${exclude_expr} or }${b}"
             done
-            # Download LimiX's source before collection so tests needing it do
-            # not skip when test_conformance_backends.py runs in another part.
-            uv run --no-sync python -c \
-              "from lazy.models import _limix_source; _limix_source.locate(download=True)"
             uv run --no-sync python -m pytest -m checkpoint -rs "${ignores[@]}"
             # Catch any backend added to the registry without a matrix part yet.
             set +e
@@ -191,8 +202,6 @@ jobs:
               exit 1
             fi
             files=(tests/lazy/test_"$PART"*.py)
-            # Run conformance first so LimiX's source is present before
-            # test_limix.py checks for it.
             uv run --no-sync python -m pytest -m checkpoint -rs \
               tests/lazy/test_conformance_backends.py \
               "${files[@]}" \

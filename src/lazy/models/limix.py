@@ -48,20 +48,16 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
-from importlib import util
 import math
 import pathlib
-import types
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
 from scipy import special
 from sklearn import preprocessing
 
 from lazy import _typing
-from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _bucket_head
@@ -214,6 +210,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     display_name = "LimiX"
     method_note = "Bucket masses of LimiX-2's 5,000-bucket head."
     extra = "limix"
+    pinned_source = _limix_source.SOURCE
     native_output = "histogram"
     # The network reads NaN itself, with a mask, as predict gives it.
     differentiable_missing = True
@@ -241,9 +238,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     # No outlier_threshold_key: LimiX-2 clips nothing. LimiXPredictor stores
     # outlier_remove_std and never reads it, and the checkpoint's encoder has
     # remove_outliers off.
-
-    # Why the members run without their key/value caches.
-    _uncached_reason: str | None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
@@ -294,76 +288,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
     # -- the per-backend interface -------------------------------------------
 
-    def _import_backend(self) -> types.ModuleType:
-        try:
-            import torch  # noqa: PLC0415, F401 - an optional, heavy extra.
-        except ImportError as error:
-            if (error.name or "").partition(".")[0] != "torch":
-                raise  # torch is there but broken: its own error says how.
-            raise _limix_source.missing_dependency("torch") from error
-        return _limix_source.load().loading
-
-    @classmethod
-    def prefetch(cls, version: str, *, download: bool = True) -> None:
-        """Fetches LimiX's source, which is not on PyPI, beside the weights.
-
-        Args:
-            version: The model version; every version runs the same source.
-            download: Whether to download the source when nothing else has
-                it (:func:`lazy.models._limix_source.locate`).
-
-        Raises:
-            ImportError: If no source is found or can be downloaded.
-        """
-        del version  # Unused: one source serves every version.
-        _limix_source.locate(download=download)
-
-    @classmethod
-    def setup(cls, *, dry_run: bool) -> bool:
-        """Downloads LimiX's source into the cache, if nothing else has it.
-
-        The source is not on PyPI, so this downloads it
-        (:func:`lazy.models._limix_source.fetch`), which a model otherwise
-        does on first use; running it ahead warms the cache before going
-        offline.
-
-        Args:
-            dry_run: Say what would be downloaded, and download nothing.
-
-        Returns:
-            Whether the source is there, or would be after a dry run.
-        """
-        if any(
-            util.find_spec(name) is None for name in ("einops", "kditransform")
-        ):
-            print(
-                "LimiX-2: not installed, skipped ('lazy-tfm[limix]' adds it)."
-            )
-            return True
-        try:
-            source = _limix_source.locate(download=False)
-        except ImportError:
-            print(
-                f"LimiX-2: downloading its source from {_limix_source.ARCHIVE}"
-            )
-            if dry_run:
-                return True
-            try:
-                source = _limix_source.locate()
-            except ImportError as error:
-                print(f"LimiX-2: {error}")
-                return False
-        print(f"LimiX-2: source at {source.root} ({source.origin}).")
-        return True
-
     def _load_checkpoint(self) -> None:
         super()._load_checkpoint()
-        source = _limix_source.load().source
         self.provenance_ = {
             **self.provenance_,
-            "source_commit": source.commit,
-            "package": source.package,
-            "source_origin": source.origin,
             "attribution": "Built with StableAI LimiX",
         }
         network = self._network()
@@ -373,17 +301,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 dtype=np.float64,
             )
             self.n_buckets_ = int(self.borders_.size - 1)
-
-    def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
-        del X, y  # Unused: only the reason for no caches is reset.
-        self._uncached_reason = None
-
-    @_ensemble.own_precision()
-    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        self._uncached_reason = None
-        super()._fit_classes(X, y)
-        if self.n_classes_ > 1:
-            self._after_fit()
 
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
@@ -400,7 +317,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.provenance_ = {**self.provenance_, **pipelines}
         if self.kv_cache_:
             self._cache_members()
-        self._warn_if_uncached()
 
     def _group_member_specs(
         self, group: _members.MemberGroup
@@ -438,7 +354,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                     pipeline.transform(X), target, seed=group.seed, task=task
                 ),
                 "cache": None,
-                "use_cache": False,
             }
             if permutations is not None:
                 entry["permutation"] = permutations[idx]
@@ -737,7 +652,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             context differs from the pass's in any value.
         """
         member = entry["member"]
-        if not (self.kv_cache_ and entry["use_cache"]):
+        if entry["cache"] is None:
             return None
         same = (
             x.shape == member.x.shape
@@ -803,17 +718,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         each chunk of queries and needs memory beside the caches held, so
         the members are cached all together or not at all.
         """
-        network = self._network()
-        if not _limix_stream.cache_supported(network):
-            self.kv_cache_ = False
-            self._uncached_reason = (
-                "this checkpoint's layer layout is not supported"
-            )
-            return
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
         if not entries:
+            return
+        network = self._network()
+        if not _limix_stream.cache_supported(network):
+            self._go_uncached("this checkpoint's layer layout is not supported")
             return
         dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
         needed = sum(
@@ -827,9 +739,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
         free = _free_device_memory(network)
         if free is not None and needed > _CACHE_MEMORY_FRACTION * free:
-            for entry in entries:
-                entry["use_cache"] = False
-            self._uncached_reason = (
+            self._go_uncached(
                 f"the caches need {needed / 1e9:.1f} GB and the process had "
                 f"{free / 1e9:.1f} GB available"
             )
@@ -838,7 +748,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             entry["cache"] = _limix_stream.prefill(
                 network, entry["member"], mixed_precision=self.mixed_precision_
             )
-            entry["use_cache"] = True
 
     def _pickled_handle(self, handle: dict[str, Any]) -> dict[str, Any]:
         """A group without its members' caches."""
@@ -860,33 +769,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 entry["cache"] = None
         if partial:
             _release_device_memory(self._network())
-        self._uncached_reason = None
         self._cache_members()
-        self._warn_if_uncached()
-
-    def _warn_if_uncached(self) -> None:
-        """Says, once, how many members run without their cache, and why."""
-        entries = []
-        for handle in self.handles_:
-            entries.extend(handle["members"])
-        if not entries:
-            return
-        uncached = sum(not entry["use_cache"] for entry in entries)
-        if self._uncached_reason is None or not uncached:
-            return
-        if uncached == len(entries):
-            self.kv_cache_ = False
-            off: dict[str, Any] = {"kv_cache": False}
-            self.provenance_ = {**self.provenance_, **off}
-        _warnings.warn(
-            f"LimiX is predicting {uncached} of its {len(entries)} members "
-            f"without the key/value cache ({self._uncached_reason}), so every "
-            "chunk of queries re-runs their context. The answers are the "
-            "same; pass kv_cache=False to silence this. A smaller bag_size "
-            "or fewer n_estimators needs less memory and runs faster, but "
-            "changes the answers.",
-            _ensemble.PerformanceWarning,
-        )
 
     def _member_logits(
         self, entry: dict[str, Any], X: _typing.FloatArray
@@ -895,7 +778,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         network = self._network()
         member = entry["member"]
         queries = entry["pipeline"].transform(X)
-        if self.kv_cache_ and entry["use_cache"]:
+        if entry["cache"] is not None:
             return _limix_stream.decode(
                 network,
                 member,
@@ -941,7 +824,7 @@ def _unpickle(
         An uninitialized instance of ``cls``; pickle sets its state.
     """
     if fitted:
-        _limix_source.load()
+        _limix_source.SOURCE.load()
     return cls.__new__(cls)
 
 

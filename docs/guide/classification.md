@@ -2,8 +2,9 @@
 
 A model that predicts a distribution over numbers can also predict one over
 classes: the class probabilities. lazy reads a target as classes when its
-values say so, and every model then answers with the probability of each
-class instead of a density. All six backends (and all six TabPFN versions) classify.
+values say so, and every model then answers with the probability of each class
+instead of a density. All seven backends (and all six TabPFN versions)
+classify.
 
 ## Which models classify
 
@@ -20,11 +21,13 @@ with the same members, seed and rows.
 | TabFM | v1.0, v1.1 | 10 | Logits averaged, then a softmax at temperature 0.9 | Shifted cyclically |
 | Causilo | v1.0, v1.5 | 10, and more by upstream ECOC | Logits averaged, then softmax (v1.0/v1.5 native), or ECOC probabilities | Permuted or shifted per member |
 | Kumo Tabular | v1-small, v1-medium, v1-large | 10, and more by upstream ECOC | Logits (native) or log-probabilities (ECOC) averaged, then softmax | Shifted cyclically |
+| EXAONE Tabular | v1.5, v1.5-fast | 10, and more by upstream ECOC | Logits (native) or log-probabilities (ECOC) averaged, then softmax | Shifted cyclically |
 | LimiX-2 | v2 | 10 | Softmaxes at temperature 0.9 averaged | Balanced permutations |
 
-TabPFN v2 to v3, TabICL, Causilo and Kumo Tabular classify with separate
-weights of their own (listed as `<version>:classifier` in `lazy models`, and
-fetched beside the regressor by `lazy download`; see {doc}`../installation`).
+TabPFN v2 to v3, TabICL, Causilo, Kumo Tabular and EXAONE Tabular classify with
+separate weights of their own (listed as `<version>:classifier` in
+`lazy models`, and fetched beside the regressor by `lazy download`; see
+{doc}`../installation`).
 TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2 classify with the same checkpoint
 file they use for regression, so no second file downloads. LimiX-2 applies
 upstream's context-fitted `MinMaxScaler`, balanced class permutations, and
@@ -34,15 +37,16 @@ recipe rather than upstream's 32-member classification configurations (see
 
 Past ten classes, TabICL predicts with upstream's hierarchy of classifiers
 (without the key/value cache; `provenance_["tabicl"]["hierarchical"]` records
-it), while Causilo and Kumo Tabular switch to upstream error-correcting output
-codes (`ECOC`, recorded in `provenance_["causilo"]["ecoc"]` and
-`provenance_["kumo"]["ecoc"]`). `softmax_temperature` sets the softmax
-temperature on TabICL, TabPFN, TabFM and LimiX-2; Causilo and Kumo have
-no logit temperature and refuse values other than `"auto"`. Upstream's
-`balance_probabilities` on TabPFN stays off.
+it), while Causilo, Kumo Tabular and EXAONE Tabular switch to upstream
+error-correcting output codes (`ECOC`, recorded in
+`provenance_["causilo"]["ecoc"]`, `provenance_["kumo"]["ecoc"]` and
+`provenance_["exaone"]["ecoc"]`). `softmax_temperature` sets the softmax
+temperature on TabICL, TabPFN, TabFM and LimiX-2; Causilo, Kumo and EXAONE
+Tabular have no logit temperature and refuse values other than `"auto"`.
+Upstream's `balance_probabilities` on TabPFN stays off.
 
 `class_shuffle=False` turns off each member's class permutation or shift across
-all six classifying backends. An ensemble of groups, bagged or of several
+all seven classifying backends. An ensemble of groups, bagged or of several
 transforms, averages the groups' probabilities, weighted by their members, as
 it averages densities.
 
@@ -292,8 +296,9 @@ using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"p_true"`, `"entropy"`), with `"p:<label>"` accepted alongside
 {data}`~lazy.interp.CLASS_PREDICTIONS`.
 
-Gradient attributions work across all six
-classifying backends, Kumo upstream ECOC, lazy's opt-in
+Gradient attributions work across every
+classifying backend that has a differentiable pass (each but EXAONE Tabular),
+Kumo upstream ECOC, lazy's opt-in
 `class_extension="ecoc"` past `max_classes`, `LazyClassifier` (including
 `class_prior`), `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
 `LazyPipeline`.

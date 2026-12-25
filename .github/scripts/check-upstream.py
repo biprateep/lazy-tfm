@@ -9,7 +9,8 @@ Prints a Markdown report with three sections:
 2. Repositories of a pinned model's family created after its newest pin: a
    new checkpoint, such as a ``tabfm-1.1.0``.
 3. Each backend package's newest release or commit against the lockfile and
-   ``[tool.uv.sources]``, and LimiX's source against its pinned commit.
+   ``[tool.uv.sources]``, and each source that lazy downloads against its
+   pinned commit.
 
 It changes nothing and fails only when a lookup fails, after printing the
 sections before it. Run it with lazy installed:
@@ -28,7 +29,6 @@ import urllib.request
 import huggingface_hub
 
 import lazy
-from lazy.models import _limix_source
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 """The repository root."""
@@ -46,10 +46,10 @@ def _pypi_version(package: str) -> str:
         return json.load(response)["info"]["version"]
 
 
-def _git_head(url: str) -> str:
-    """The commit at the head of the default branch of the repository."""
+def _git_head(url: str, ref: str) -> str:
+    """The commit that a repository's ``ref`` names."""
     out = subprocess.run(
-        ["git", "ls-remote", url, "HEAD"],
+        ["git", "ls-remote", "--exit-code", url, ref],
         check=True,
         capture_output=True,
         text=True,
@@ -156,8 +156,9 @@ def _new_repositories(api: huggingface_hub.HfApi) -> list[str]:
 def _packages() -> list[str]:
     """The backend packages' table.
 
-    A package installed from git, and LimiX's source, are compared by the
-    head commit, which may differ from the pin without being ahead of it.
+    A package installed from git, and a source that lazy downloads, are
+    compared by the head commit, which may differ from the pin without being
+    ahead of it.
 
     Returns:
         The report's lines.
@@ -166,13 +167,18 @@ def _packages() -> list[str]:
     locked = {_canonical(p["name"]): p["version"] for p in lock["package"]}
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
     git = {
-        _canonical(name): (source["git"], source["rev"])
+        _canonical(name): (source["git"], source["rev"], "HEAD")
         for name, source in pyproject["tool"]["uv"]["sources"].items()
         if "git" in source
     }
     backends = {_canonical(c.package) for c in lazy.CHECKPOINTS.values()}
     pypi = sorted((backends & locked.keys()) - git.keys())
-    git["LimiX source"] = (_limix_source.REPOSITORY, _limix_source.LIMIX_COMMIT)
+    for backend in lazy.ESTIMATORS.values():
+        source = getattr(backend, "pinned_source", None)
+        if source is not None:
+            branch = f"refs/heads/{source.branch}" if source.branch else "HEAD"
+            pin = (source.repository, source.commit, branch)
+            git[f"{source.name} source"] = pin
     lines = [
         "## Backend packages",
         "",
@@ -183,8 +189,8 @@ def _packages() -> list[str]:
         latest = _pypi_version(package)
         status = _status(locked[package], latest)
         lines.append(_row(package, locked[package], latest, status))
-    for package, (url, rev) in sorted(git.items()):
-        head = _git_head(url)
+    for package, (url, rev, branch) in sorted(git.items()):
+        head = _git_head(url, branch)
         lines.append(_row(package, rev[:7], head[:7], _status(rev, head)))
     return lines
 

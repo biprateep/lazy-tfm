@@ -10,6 +10,7 @@ it:
 | Pretrained weights   | `~/.cache/huggingface/hub`                              | `HF_HOME`                            |
 | Benchmark catalogs   | `$XDG_CACHE_HOME/lazy-tfm`, else `%LOCALAPPDATA%\lazy-tfm` on Windows and `~/.cache/lazy-tfm` elsewhere | `LAZY_DATA_HOME`, else `XDG_CACHE_HOME` |
 | LimiX's source       | `limix/` in the catalogs' directory                     | `LAZY_LIMIX_SRC` (a checkout), else as the catalogs |
+| EXAONE Tabular's source | `exaone/` in the catalogs' directory                | `LAZY_EXAONE_SRC` (a checkout), else as the catalogs |
 | Encoder embeddings   | `embeddings/v1/` in the catalogs' directory             | an encoder's `cache=` directory, else as the catalogs |
 
 Compute nodes often have no outbound network access. We recommend warming the
@@ -28,8 +29,8 @@ is_cached("tabpfn", "v3.5")             # on the compute node: True
 fetch_dc1(download_if_missing=False)
 ```
 
-For LimiX-2, `download_checkpoint("limix")` also fetches LimiX's source,
-which is not on PyPI, and `is_cached("limix")` checks for both. Setting
+For LimiX-2 and EXAONE Tabular, `download_checkpoint` also fetches the model's
+source, which is not on PyPI, and `is_cached` checks for both. Setting
 `HF_HUB_OFFLINE=1` on the compute node has the same effect for the weights
 and also stops the source from being downloaded. The checkpoint that a model
 loads is exactly the one {func}`~lazy.models.download_checkpoint` fetches (see

@@ -3,6 +3,7 @@
 """The ``device`` parameter, resolved without touching a GPU."""
 
 import contextlib
+import os
 import pathlib
 import types
 
@@ -92,6 +93,9 @@ def test_free_memory_on_mps_is_metals_share_less_what_torch_holds(
 def _cuda_memory(monkeypatch, *, free, total, fraction, reserved, allocated):
     """Makes torch.cuda report the given memory, in bytes, on any device.
 
+    The device has memory of its own, unless :func:`_props` says otherwise
+    after this call.
+
     Returns:
         The device indices each call was given, in order, as a list of
         (name, index) pairs.
@@ -122,6 +126,7 @@ def _cuda_memory(monkeypatch, *, free, total, fraction, reserved, allocated):
     monkeypatch.setattr(
         torch.cuda, "memory_allocated", answer("allocated", allocated)
     )
+    _props(monkeypatch, is_integrated=False)
     return calls
 
 
@@ -206,6 +211,34 @@ def test_free_memory_on_cuda_is_never_negative_past_the_cap(monkeypatch):
         allocated=40,
     )
     assert _device.free_memory("cuda:0") == 0
+
+
+def test_free_memory_on_an_integrated_gpu_counts_what_the_system_gives_up(
+    monkeypatch,
+):
+    _cuda_memory(
+        monkeypatch,
+        free=20,
+        total=100,
+        fraction=1.0,
+        reserved=10,
+        allocated=5,
+    )
+    monkeypatch.setattr(_device, "_available_memory", lambda: 70)
+    assert _device.free_memory("cuda:0") == 25
+    # A GPU whose properties do not say may have memory of its own.
+    _props(monkeypatch)
+    assert _device.free_memory("cuda:0") == 25
+    _props(monkeypatch, is_integrated=True)
+    assert _device.free_memory("cuda:0") == 75
+
+
+@pytest.mark.skipif(
+    not pathlib.Path("/proc/meminfo").exists(), reason="reads Linux's file"
+)
+def test_the_systems_available_memory_is_in_bytes():
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    assert total / 1_000 < _device._available_memory() <= total
 
 
 def test_only_the_device_modules_call_torch_cuda():

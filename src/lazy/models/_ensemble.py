@@ -71,6 +71,7 @@ from lazy.models import _ecoc
 from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
+from lazy.models import _pinned_source
 from lazy.models import _progress
 from lazy.models import _transforms
 from lazy.models import _weights
@@ -153,7 +154,7 @@ the model's own setting.
 MANY_CLASSES: tuple[str, ...] = ("hierarchical", "ecoc")
 """How an upstream classifier goes beyond its own number of classes, which a
 backend declares in ``many_classes``: a hierarchy of classifiers (TabICL's),
-or error-correcting output codes (ECOC, Kumo's and Causilo's).
+or error-correcting output codes (ECOC, Kumo's, Causilo's and EXAONE's).
 """
 
 REQUIRED_PROVENANCE: tuple[str, ...] = (
@@ -267,9 +268,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     any object, kept in ``handles_`` (and in ``regressor_`` when there is one
     group) and passed back unchanged to :meth:`_predict_group` for every chunk
     of queries. Besides returning it, a fit may set fitted attributes of its
-    own, lower ``kv_cache_`` to the mode that actually ran and add keys to
-    ``provenance_``, but it may not change the planned members, their rows or
-    their seeds. :meth:`_check_backend_params` and
+    own, lower ``kv_cache_`` to the mode that actually ran
+    (:meth:`_go_uncached` turns the caches off) and add keys to
+    ``provenance_``, but it may not change the planned members, their rows
+    or their seeds. :meth:`_check_backend_params` and
     :meth:`_check_regression_params` may likewise record the backend's own
     resolved parameters.
 
@@ -334,10 +336,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     :meth:`prefetch` for downloads beside the weights,
     :meth:`clear_upstream_caches` for upstream's own caches, :meth:`setup`
     for ``lazy setup``, ``cpu_note`` for the CPU warning,
-    :meth:`_device_problem` for a device the model cannot use, and
-    :meth:`_relocated_provenance` for the provenance entries a backend
-    derives from the device, which unpickling under ``device="auto"``
-    brings up to date. Each defaults to doing nothing.
+    :meth:`_device_problem` for a device the model cannot use,
+    :meth:`_mixed_precision_problem` for a GPU that lacks what its reduced
+    precision needs, and :meth:`_relocated_provenance` for the provenance
+    entries a backend derives from the device, which unpickling brings up
+    to date. Each defaults to doing nothing.
 
     Attributes:
         display_name: The model's name in progress bars and warnings.
@@ -427,6 +430,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             for the documentation's table of the backends.
         upstream_package: The package :meth:`_import_backend` imports, such
             as ``"tabicl"``.
+        pinned_source: The model's code, where PyPI does not have it
+            (:mod:`lazy.models._pinned_source`). :meth:`_import_backend`
+            then loads it, :meth:`prefetch` and :meth:`setup` download it,
+            and ``provenance_`` records where it came from.
         recipes: Each version's own recipe, every upstream setting the
             backend pins for it, by name (:meth:`_pinned_recipe`).
         checkpoints: The pinned weights of a backend from another package,
@@ -482,6 +489,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
+    pinned_source: ClassVar[_pinned_source.PinnedSource | None] = None
     recipes: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
     checkpoints: ClassVar[tuple[_hub.Checkpoint, ...]] = ()
     default_version: ClassVar[str] = ""
@@ -516,24 +524,28 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
     # -- the per-backend interface -----------------------------------------
 
-    def _import_backend(self) -> types.ModuleType:
+    def _import_backend(self) -> Any:
         """Imports the model's package, naming the extra if it is missing.
 
-        The default imports ``upstream_package`` (:func:`import_extra`); a
-        backend whose package needs more than an import overrides it.
+        The default loads ``pinned_source``, or imports ``upstream_package``
+        (:func:`import_extra`); a backend whose package needs more than that
+        overrides it.
 
         Returns:
-            The imported package.
+            The imported package, or the modules that ``pinned_source``
+            loads.
 
         Raises:
             ImportError: Naming the extra when the package is not installed.
-            NotImplementedError: If the backend names no package and does
-                not override this method.
+            NotImplementedError: If the backend names neither and does not
+                override this method.
         """
+        if self.pinned_source is not None:
+            return self.pinned_source.load()
         if not self.upstream_package:
             raise NotImplementedError(
                 f"{type(self).__name__} must set upstream_package or "
-                "override _import_backend"
+                "pinned_source, or override _import_backend"
             )
         return import_extra(
             self.upstream_package,
@@ -555,10 +567,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         del X, y  # Unused: nothing to prepare.
 
     def _after_fit(self) -> None:
-        """Finishes a fit that succeeded, once ``provenance_`` is checked.
+        """Finishes a fit of either task, once ``provenance_`` is set.
 
-        It may record more fitted attributes and provenance keys, but under
-        the same rules as :meth:`_fit_group`. The default does nothing.
+        A fit to a constant target or to one class, which runs no model, does
+        not call it. It may record more fitted attributes and provenance
+        keys, but under the same rules as :meth:`_fit_group`. The default does
+        nothing.
         """
         return
 
@@ -1200,7 +1214,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Raises:
             NotImplementedError: If ``version`` is not one of
-                ``differentiable_versions``.
+                ``differentiable_versions``, or the backend implements no
+                pass for this task.
             ValueError: If the fit ran a feature transform of the model's
                 package other than its ``"none"``, or a clip of the model's
                 package, which the pass does not run
@@ -1208,19 +1223,23 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 column, native bagging, or a constant target; or, for a
                 context that moves, a transform or a clip of lazy's.
         """
-        diff_tasks = self._differentiable_tasks(
-            self.version, classifies=self._classifies()
-        )
         versions = self.differentiable_versions
         if versions is not None and self.version not in versions:
             raise NotImplementedError(
                 f"{self.display_name} {self.version} has no differentiable "
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
-        if self._classifies() and "classification" not in diff_tasks:
+        classifies = self._classifies()
+        task, kind = (
+            ("classification", "classification")
+            if classifies
+            else ("regression", "forward")
+        )
+        if task not in self._differentiable_tasks(
+            self.version, classifies=classifies
+        ):
             raise NotImplementedError(
-                f"{type(self).__name__} has no differentiable "
-                "classification pass"
+                f"{type(self).__name__} has no differentiable {kind} pass"
             )
         if hasattr(self, "constant_target_"):
             raise ValueError(
@@ -1354,10 +1373,24 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self.checkpoint_ = spec.download()
         self.__dict__.pop("_relocate_checkpoint", None)
         self.provenance_ = spec.provenance(device=self.device_)
+        if self.pinned_source is not None:
+            source = self.pinned_source.load().source
+            self.provenance_ = {**self.provenance_, **source.provenance()}
 
     def _checkpoint_spec(self) -> _hub.Checkpoint:
-        """The pinned checkpoint of this backend and version."""
-        return _hub.get_checkpoint(self.backend or "", self.version)
+        """The pinned checkpoint of this backend, version and task.
+
+        A classifier whose weights are a file of their own is pinned beside
+        the version, as ``"<version>:classifier"``.
+        """
+        backend = self.backend or ""
+        classifier = f"{self.version}:classifier"
+        if (
+            self._classifies()
+            and f"{backend}:{classifier}" in _hub.tables(backend)[0]
+        ):
+            return _hub.get_checkpoint(backend, classifier)
+        return _hub.get_checkpoint(backend, self.version)
 
     def _progress_postfix(
         self, dist: distributions.Distribution
@@ -1460,8 +1493,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         :func:`lazy.download_checkpoint` calls it before fetching the
         weights, and :func:`lazy.is_cached` with ``download=False``, so that
-        a model with more to fetch (source code that is not on PyPI, say)
-        can be warmed up before going offline. The default fetches nothing.
+        a model with more to fetch can be warmed up before going offline.
+        The default fetches ``pinned_source``, if there is one.
 
         Args:
             version: The model version whose weights are being fetched.
@@ -1472,7 +1505,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ImportError: If something the model needs is missing and
                 ``download`` is False, or cannot be fetched.
         """
-        del version, download  # Unused: nothing to fetch.
+        del version  # Unused: one source serves every version.
+        if cls.pinned_source is not None:
+            cls.pinned_source.locate(download=download)
 
     @classmethod
     def clear_upstream_caches(cls) -> None:
@@ -1492,8 +1527,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         named on its command line. It installs or fetches what PyPI cannot
         provide, prints a line saying what it did, and does nothing when the
         extra is not installed or the install is already complete, so that
-        it is safe to run again. The default has nothing to do and prints
-        nothing.
+        it is safe to run again. The default downloads ``pinned_source``; a
+        model without one has nothing to do, and prints nothing.
 
         Args:
             dry_run: Say what would be done, and change nothing.
@@ -1502,8 +1537,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             Whether the model is complete, or would be after a dry run;
             True for a model whose extra is not installed.
         """
-        del dry_run  # Unused: nothing to do.
-        return True
+        return cls.pinned_source is None or cls.pinned_source.setup(
+            dry_run=dry_run
+        )
 
     # -- fitting -----------------------------------------------------------
 
@@ -1516,6 +1552,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Args:
             device: A resolved device, such as ``"mps"``.
+
+        Returns:
+            The reason, as a clause, or None.
+        """
+        del device  # Unused: no limit by default.
+        return None
+
+    def _mixed_precision_problem(self, device: str) -> str | None:
+        """Why ``mixed_precision`` cannot run on ``device`` here, or None.
+
+        A backend overrides it for a need of its reduced-precision pass. A
+        problem runs the model in float32, with a warning.
+
+        Args:
+            device: The CUDA device, such as ``"cuda:0"``.
 
         Returns:
             The reason, as a clause, or None.
@@ -1538,11 +1589,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"{problem}. Use device='cpu' or device='auto'."
         )
 
+    def _resolve_precision(self) -> None:
+        """Sets ``mixed_precision_`` for ``device_``.
+
+        Reduced precision exists only on CUDA; on any other device every
+        backend runs in float32.
+        """
+        self.mixed_precision_ = bool(self.mixed_precision) and str(
+            self.device_
+        ).startswith("cuda")
+        if not self.mixed_precision_:
+            return
+        problem = self._mixed_precision_problem(self.device_)
+        if problem is not None:
+            self.mixed_precision_ = False
+            _warnings.warn(
+                f"{self.display_name} runs in float32 on "
+                f"device={self.device_!r}, which is slower: {problem}. Pass "
+                "mixed_precision=False to do so without this warning.",
+                PerformanceWarning,
+            )
+
     def _resolve_device(self) -> bool:
         """Sets ``device_`` from ``device``, and ``mixed_precision_`` for it.
-
-        Reduced precision exists only on a GPU; on a CPU every backend runs
-        in float32.
 
         Returns:
             Whether ``"auto"`` moved the model to the CPU, with a warning,
@@ -1566,9 +1635,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             )
             device = "cpu"
         self.device_ = device
-        self.mixed_precision_ = bool(self.mixed_precision) and str(
-            self.device_
-        ).startswith("cuda")
+        self._resolve_precision()
         return problem is not None
 
     @own_precision()
@@ -1633,6 +1700,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             "class_extension": self.class_extension,
             **ecoc_info,
         }
+        self._after_fit()
 
     def _start_fit(self) -> bool:
         """Validates the parameters, then resolves the seed and the device.
@@ -1828,12 +1896,20 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             supported.append("classification")
         return tuple(supported)
 
-    def _uses_lazy_ecoc(self) -> bool:
-        """Whether this classification fit runs lazy's opt-in ECOC."""
-        if not self._classifies() or self.class_extension != "ecoc":
+    def _exceeds_max_classes(self) -> bool:
+        """Whether this fit has more classes than the model's head takes."""
+        if not self._classifies():
             return False
         limit = self.max_classes.get(self.version)
         return limit is not None and self.n_classes_ > limit
+
+    def _uses_lazy_ecoc(self) -> bool:
+        """Whether lazy's opt-in ECOC takes this fit past ``max_classes``."""
+        return self._exceeds_max_classes() and self.class_extension == "ecoc"
+
+    def _uses_upstream_extension(self) -> bool:
+        """Whether upstream's package takes this fit past ``max_classes``."""
+        return self._exceeds_max_classes() and self.class_extension != "ecoc"
 
     def _group_n_classes(self) -> int:
         """Class count seen by each native group (``limit`` under ECOC)."""
@@ -2106,6 +2182,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"pass bag_size={limit} with n_estimators >= {needed} so the "
             "members together cover it.",
             ContextSizeWarning,
+        )
+
+    def _go_uncached(self, reason: str) -> None:
+        """Turns the key/value caches of a fitted model off, with a warning.
+
+        For a backend that finds, once its members are fitted, that it
+        cannot hold their caches. ``kv_cache_`` and ``provenance_`` then say
+        False, and the answers stay the same.
+
+        Args:
+            reason: Why there are no caches, as a clause.
+        """
+        self.kv_cache_ = False
+        self.provenance_ = {**self.provenance_, "kv_cache": False}
+        _warnings.warn(
+            f"{self.display_name} is predicting without the key/value cache "
+            f"({reason}), so every chunk of queries re-runs the context. The "
+            "answers are the same; pass kv_cache=False to silence this. A "
+            "larger chunk_size re-runs the context less often, where the "
+            "device has room for it. A smaller bag_size or fewer "
+            "n_estimators needs less memory and runs faster, but changes the "
+            "answers.",
+            PerformanceWarning,
         )
 
     def _recipe(self) -> dict[str, Any]:
@@ -2745,10 +2844,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Under ``device="auto"``, a fitted model resolves ``device_`` and
         ``mixed_precision_`` again, so a model fitted on a GPU predicts on
-        the CPU where there is none. ``provenance_`` records them, with the
-        backend's own entries from :meth:`_relocated_provenance`. An
-        explicit device is kept, unless :meth:`_device_problem` rules it out
-        on this machine.
+        the CPU where there is none. An explicit device is kept, unless
+        :meth:`_device_problem` rules it out on this machine, and only
+        ``mixed_precision_`` is resolved again; where the machine lacks the
+        device, the first prediction says so. ``provenance_`` records both,
+        with the backend's own entries from :meth:`_relocated_provenance`.
 
         Args:
             state: The pickled ``__dict__``.
@@ -2772,18 +2872,26 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 self.regressor_ = self.handles_[0]
         if "checkpoint_" in state:
             self._relocate_checkpoint = True
-        if "device_" in state and _device.is_auto(self.device):
+        if "device_" not in state:
+            return
+        automatic = _device.is_auto(self.device)
+        if self.device_ == "cpu" and not automatic:
+            return
+        if automatic:
             self._resolve_device()
-            self.provenance_ = {
-                **self.provenance_,
-                "device": self.device_,
-                "mixed_precision": self.mixed_precision_,
-                **self._relocated_provenance(),
-            }
-        elif "device_" in state and self.device_ != "cpu":
+        else:
             problem = self._device_problem(self.device_)
             if problem is not None:
                 self._refuse_device(self.device_, problem)
+            if not _device.is_present(self.device_):
+                return
+            self._resolve_precision()
+        self.provenance_ = {
+            **self.provenance_,
+            "device": self.device_,
+            "mixed_precision": self.mixed_precision_,
+            **self._relocated_provenance(),
+        }
 
     def _relocated_provenance(self) -> dict[str, Any]:
         """The backend's provenance entries that follow the device.

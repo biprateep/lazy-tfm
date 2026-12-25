@@ -2,7 +2,6 @@
 # Copyright (c) 2025 Biprateep Dey
 """LimiXBarDistribution: what the uniform conformance suite does not cover."""
 
-import builtins
 import functools
 import os
 import pathlib
@@ -13,9 +12,9 @@ import threading
 import warnings
 
 import fakes
-import limix_skip
 import numpy as np
 import pytest
+import sources
 import threads
 
 import lazy
@@ -31,9 +30,8 @@ from lazy.models import limix
 @pytest.fixture(autouse=True)
 def _skip_without_the_source(request: pytest.FixtureRequest) -> None:
     """Skips a checkpoint test when LimiX's source is not at hand."""
-    if (
-        request.node.get_closest_marker("checkpoint")
-        and not limix_skip.source_present()
+    if request.node.get_closest_marker("checkpoint") and not sources.present(
+        _limix_source.SOURCE
     ):
         pytest.skip("needs LimiX's source")
 
@@ -70,11 +68,19 @@ def _missing_source():
 
 
 def test_fitting_without_the_source_says_how_to_install_it(monkeypatch, data):
-    monkeypatch.setattr(_limix_source, "locate", _missing_source)
-    monkeypatch.setattr(_limix_source, "_loaded", {})
+    monkeypatch.setattr(_limix_source.SOURCE, "locate", _missing_source)
+    monkeypatch.setattr(_limix_source.SOURCE, "_loaded", None)
     X, z, _ = data
     with pytest.raises(ImportError, match=r"lazy-tfm\[limix\]"):
         _model().fit(X, z)
+
+
+def test_the_provenance_says_which_source_ran(monkeypatch, data):
+    X, z, _ = data
+    model = fakes.Backend("limix", monkeypatch)().fit(X, z)
+    source = _limix_source.SOURCE.load().source
+    assert source.provenance().items() <= model.provenance_.items()
+    assert model.provenance_["source_commit"] == "0" * 40
 
 
 @pytest.mark.parametrize("unpickled", [False, True])
@@ -294,7 +300,7 @@ def test_a_model_whose_caches_do_not_fit_records_the_cache_as_off(
     monkeypatch.setattr(_limix_stream, "cache_bytes", lambda *args: 1)
     # The warning also names the trade that would let more caches fit.
     with pytest.warns(
-        lazy.PerformanceWarning, match="2 of its 2 members.*smaller bag_size"
+        lazy.PerformanceWarning, match="without the key/value.*smaller bag_size"
     ):
         model = _model().fit(X, z)
     assert model.kv_cache_ is False
@@ -305,9 +311,7 @@ def test_a_model_whose_caches_do_not_fit_records_the_cache_as_off(
 def test_a_cache_that_does_not_fit_falls_back(monkeypatch, data):
     X, z, X_test = data
     monkeypatch.setattr(limix, "_free_device_memory", lambda network: 1)
-    with pytest.warns(
-        lazy.PerformanceWarning, match="2 of its 2 members without"
-    ):
+    with pytest.warns(lazy.PerformanceWarning, match="without the key/value"):
         fallback = _model().fit(X, z)
     assert fallback.kv_cache_ is False
     for handle in fallback.handles_:
@@ -342,7 +346,7 @@ def test_a_large_unbagged_context_warns(monkeypatch, data):
 
 
 def test_an_unfitted_model_pickles_without_the_source(monkeypatch):
-    monkeypatch.setattr(_limix_source, "load", _missing_source)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", _missing_source)
     restored = pickle.loads(pickle.dumps(_model(n_estimators=3)))
     assert restored.get_params()["n_estimators"] == 3
 
@@ -444,7 +448,7 @@ def test_the_members_are_cached_together_or_not_at_all(
     assert model.kv_cache_ is cached
     uses = []
     for handle in model.handles_:
-        uses.extend(entry["use_cache"] for entry in handle["members"])
+        uses.extend(entry["cache"] is not None for entry in handle["members"])
     assert uses == [cached] * 8
     warned = [
         str(w.message)
@@ -452,7 +456,7 @@ def test_the_members_are_cached_together_or_not_at_all(
         if issubclass(w.category, lazy.PerformanceWarning)
     ]
     assert len(warned) == (0 if cached else 1)
-    assert all("8 of its 8 members without" in m for m in warned)
+    assert all("without the key/value" in m for m in warned)
 
 
 @pytest.mark.checkpoint
@@ -462,7 +466,7 @@ def test_an_uncached_model_predicts_as_one_without_the_cache(monkeypatch, data):
     with pytest.warns(lazy.PerformanceWarning) as record:
         model = _model(n_estimators=8).fit(X, z)
     assert len(record) == 1
-    assert "8 of its 8 members without" in str(record[0].message)
+    assert "without the key/value" in str(record[0].message)
     assert record[0].filename == __file__
     assert model.kv_cache_ is False
     np.testing.assert_array_equal(
@@ -480,7 +484,7 @@ def test_an_unpickled_model_rebuilds_its_caches_only_if_all_fit(
     before = model.predict_proba(X_test)
     restored = pickle.loads(pickle.dumps(model))
     held, calls = _simulated_gpu(monkeypatch, 5, 1)  # room for 3 of 4
-    with pytest.warns(lazy.PerformanceWarning, match="4 of its 4 members"):
+    with pytest.warns(lazy.PerformanceWarning, match="without the key/value"):
         after = restored.predict_proba(X_test)
     assert calls == [0]
     assert held[0] == 0
@@ -519,7 +523,7 @@ def test_a_failed_cache_rebuild_measures_memory_without_its_caches(
         restored.predict_proba(X_test)
     # Without the first run's two caches, the budget holds all four.
     np.testing.assert_array_equal(restored.predict_proba(X_test), expected)
-    assert all(entry["use_cache"] for entry in members)
+    assert all(entry["cache"] is not None for entry in members)
     assert restored.kv_cache_ is True
 
 
@@ -575,14 +579,6 @@ def test_overlapping_silenced_calls_give_stdout_back():
     assert sys.stdout is stdout
 
 
-def test_fitting_without_torch_says_how_to_install_limix(monkeypatch, data):
-    monkeypatch.setitem(sys.modules, "torch", None)  # as if not installed
-    X, z, _ = data
-    with pytest.raises(ImportError, match=r"lazy-tfm\[limix\]") as caught:
-        _model().fit(X, z)
-    assert "'torch'" in str(caught.value)
-
-
 def test_a_spread_float64_cannot_resolve_is_refused():
     borders = np.linspace(-3.0, 3.0, 5001)
     np.testing.assert_allclose(
@@ -597,21 +593,6 @@ def test_fitting_a_target_with_a_tiny_spread_says_to_centre_it(data):
     X, z, _ = data
     with pytest.raises(ValueError, match="Centre or rescale"):
         _model().fit(X, 1e10 + 1e-5 * z)
-
-
-def test_a_broken_torch_install_is_not_reworded(monkeypatch, data):
-    real_import = builtins.__import__
-
-    def failing_import(name, *args, **kwargs):
-        if name == "torch":
-            raise ImportError("libtorch_cuda.so: cannot open", name="_C")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", failing_import)
-    X, z, _ = data
-    with pytest.raises(ImportError, match="libtorch_cuda") as caught:
-        _model().fit(X, z)
-    assert "lazy-tfm" not in str(caught.value)
 
 
 # -- the differentiable forward pass -----------------------------------------
@@ -681,15 +662,18 @@ def _with_upstreams_pipelines(monkeypatch):
     Returns:
         The backend's class, whose network is the fake's.
     """
-    pipeline, load = limix._limix_preprocess.MemberPipeline, _limix_source.load
+    pipeline, load = (
+        limix._limix_preprocess.MemberPipeline,
+        _limix_source.SOURCE.load,
+    )
     model = fakes.install("limix", monkeypatch)
     monkeypatch.setattr(limix._limix_preprocess, "MemberPipeline", pipeline)
-    monkeypatch.setattr(_limix_source, "load", load)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", load)
     return model
 
 
 @pytest.mark.skipif(
-    not limix_skip.source_present(), reason="needs LimiX's source"
+    not sources.present(_limix_source.SOURCE), reason="needs LimiX's source"
 )
 @pytest.mark.parametrize("context_moves", [False, True])
 def test_the_pass_runs_upstreams_recipe_as_predict_does(
@@ -1096,7 +1080,7 @@ def test_member_pipeline_forward_preserves_fit_input_dtype(
     class _Loaded:
         preprocess = _Preprocess()
 
-    monkeypatch.setattr(_limix_source, "load", _Loaded)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", _Loaded)
     pipe = _limix_preprocess.MemberPipeline(
         "auto_quantile", (1, 2, 3), shuffle=False
     )

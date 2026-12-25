@@ -67,7 +67,6 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -417,32 +416,16 @@ class TabICLQuantile(
         self.class_extension = class_extension
 
     def _after_fit(self) -> None:
-        self._expose_regressor()
-        # Every regressor runs on the one shared network, whose head fixes
-        # how many quantiles a row gets.
-        network = self.handles_[0].regressors[0].model_
-        self.n_quantiles_ = int(network.num_quantiles)
-
-    def _expose_regressor(self) -> None:
-        """Sets ``regressor_`` to upstream's estimator, when one serves all.
-
-        The base class keeps the one group's handle there.
-        """
+        # The base class keeps the one group's handle as regressor_; here it
+        # is upstream's estimator, when one serves all.
         handle = self.__dict__.pop("regressor_", None)
         if handle is not None and len(handle.regressors) == 1:
             self.regressor_ = handle.regressors[0]
-
-    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        super()._fit_classes(X, y)
-        self._expose_regressor()
-
-    def _checkpoint_spec(self) -> _hub.Checkpoint:
-        # The classifier's weights are a file of their own.
-        if self._classifies():
-            return _hub.get_checkpoint(
-                self.backend or "", f"{self.version}:classifier"
-            )
-        return super()._checkpoint_spec()
+        if not self._classifies():
+            # Every regressor runs on the one shared network, whose head
+            # fixes how many quantiles a row gets.
+            network = self.handles_[0].regressors[0].model_
+            self.n_quantiles_ = int(network.num_quantiles)
 
     def _has_softmax(self) -> bool:
         return self._classifies()
@@ -987,11 +970,7 @@ class TabICLQuantile(
         )
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
-        if (
-            self._classifies()
-            and self.n_classes_ > self.max_classes[self.version]
-            and not self._uses_lazy_ecoc()
-        ):
+        if self._uses_upstream_extension():
             raise NotImplementedError(
                 "TabICL hierarchical classification (more than "
                 f"{self.max_classes[self.version]} classes) has no "
@@ -1196,10 +1175,7 @@ class TabICLQuantile(
                 **_CLASS_RECIPES[self.version],
                 "class_shuffle_method": self._class_shuffle_method(),
                 "softmax_temperature": self._temperature(),
-                "hierarchical": (
-                    self.n_classes_ > self.max_classes[self.version]
-                    and not self._uses_lazy_ecoc()
-                ),
+                "hierarchical": self._uses_upstream_extension(),
             }
         return {
             **super()._recipe(),
