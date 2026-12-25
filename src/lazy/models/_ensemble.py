@@ -401,9 +401,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             :func:`lazy.models._differentiable.smoothed_ranks` is in
             effect, and computes them exactly otherwise.
         differentiable_versions: The versions that have a differentiable
-            forward pass, or None for every version; empty for a backend
-            without one. The pass of any other version raises
-            NotImplementedError before it runs.
+            forward pass, or None for every version. The pass of any other
+            version raises NotImplementedError before it runs.
         differentiable_missing: Whether ``_forward_group`` reads a
             missing value, ``NaN``, as ``predict`` reads it, with a
             gradient of 0 in it. If not, ``_differentiable_density``
@@ -1214,7 +1213,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Raises:
             NotImplementedError: If ``version`` is not one of
-                ``differentiable_versions``.
+                ``differentiable_versions``, or the backend implements no
+                pass for this task.
             ValueError: If the fit ran a feature transform of the model's
                 package other than its ``"none"``, or a clip of the model's
                 package, which the pass does not run
@@ -1222,21 +1222,23 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 column, native bagging, or a constant target; or, for a
                 context that moves, a transform or a clip of lazy's.
         """
-        diff_tasks = self._differentiable_tasks(
-            self.version, classifies=self._classifies()
-        )
         versions = self.differentiable_versions
         if versions is not None and self.version not in versions:
-            others = ", ".join(versions)
             raise NotImplementedError(
                 f"{self.display_name} {self.version} has no differentiable "
-                "forward pass"
-                + (f"; its versions with one: {others}" if others else "")
+                f"forward pass; its versions with one: {', '.join(versions)}"
             )
-        if self._classifies() and "classification" not in diff_tasks:
+        classifies = self._classifies()
+        task, kind = (
+            ("classification", "classification")
+            if classifies
+            else ("regression", "forward")
+        )
+        if task not in self._differentiable_tasks(
+            self.version, classifies=classifies
+        ):
             raise NotImplementedError(
-                f"{type(self).__name__} has no differentiable "
-                "classification pass"
+                f"{type(self).__name__} has no differentiable {kind} pass"
             )
         if hasattr(self, "constant_target_"):
             raise ValueError(

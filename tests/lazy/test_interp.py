@@ -1243,35 +1243,18 @@ def test_a_group_takes_the_sum_of_its_columns_gradients(differentiable):
     )
 
 
-class _NoVersionWithAPass(standins.HistogramStandIn):
-    """A backend that says that none of its versions has a pass."""
-
-    differentiable_versions = ()
-
-
 @pytest.mark.parametrize(
     ("model", "message", "needs_torch"),
     [
         (dummy.DummyRegressor(), "needs a lazy backend", False),
+        # Its recipe has transforms, but another fit would have no pass either.
         (
             standins.HistogramStandIn(n_estimators=2, progress=False),
-            r"'gradient': .*fit with transforms=\('none',\)",
-            True,
-        ),
-        (
-            standins.HistogramStandIn(
-                n_estimators=2, progress=False, transforms=("none",)
-            ),
-            "'gradient': .*no differentiable forward pass",
-            True,
-        ),
-        (
-            _NoVersionWithAPass(n_estimators=2, progress=False),
             "'gradient': .*no differentiable forward pass$",
             True,
         ),
     ],
-    ids=["no-pass", "transformed", "no-forward", "no-version"],
+    ids=["no-backend", "no-pass"],
 )
 def test_a_model_without_a_differentiable_pass_is_refused(
     data, model, message, needs_torch
@@ -1281,6 +1264,15 @@ def test_a_model_without_a_differentiable_pass_is_refused(
         pytest.importorskip("torch")
     model.fit(X_context, y_context)
     with pytest.raises(ValueError, match=message):
+        interp.explain(model, X, y, X_context, y_context, method="gradient")
+
+
+def test_a_fit_whose_transforms_have_no_pass_says_how_to_refit(differentiable):
+    model, X_context, y_context, X, y = differentiable
+    model.set_params(transforms="auto").fit(X_context, y_context)
+    with pytest.raises(
+        ValueError, match=r"'gradient': .*fit with transforms=\('none',\)"
+    ):
         interp.explain(model, X, y, X_context, y_context, method="gradient")
 
 
@@ -1650,11 +1642,11 @@ def test_a_bad_context_argument_is_refused_by_name(
         (dummy.DummyRegressor(), "needs a lazy backend", False),
         (
             standins.HistogramStandIn(n_estimators=2, progress=False),
-            r"'gradient': .*fit with transforms=\('none',\)",
+            "'gradient': .*no differentiable forward pass$",
             True,
         ),
     ],
-    ids=["no-pass", "transformed"],
+    ids=["no-backend", "no-pass"],
 )
 def test_context_gradients_refuse_a_model_without_a_differentiable_pass(
     data, model, message, needs_torch

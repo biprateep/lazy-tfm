@@ -210,7 +210,6 @@ class EXAONEQuantile(
         "package cuts a larger one"
     )
     # Upstream's network runs outside autograd.
-    differentiable_versions = ()
     recipes = _RECIPES
     # Beyond 10 classes, upstream runs error-correcting codes.
     max_classes = dict.fromkeys(_RECIPES, 10)

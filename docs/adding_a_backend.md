@@ -201,9 +201,8 @@ upstream's pipeline refitted on the context, and their gradient from the same
 steps written in torch (`_differentiable.pinned`).
 
 A backend whose pass covers some of its versions only lists them in
-`differentiable_versions`, and one that has no pass sets it to `()`; the pass
-of another version raises `NotImplementedError`, and the gradient checks of
-`lazy.testing` skip it.
+`differentiable_versions`; the pass of another version raises
+`NotImplementedError`, and the gradient checks of `lazy.testing` skip it.
 
 A network that ranks each query cell among the context's values of its
 column, as TabPFN v3.5 and Causilo 1.5 do, has a zero gradient in the query
