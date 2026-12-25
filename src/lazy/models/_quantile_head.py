@@ -13,8 +13,8 @@ backend in another package; the class says what such a backend implements.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -99,19 +99,25 @@ class QuantileHead:
     """The native grid and density tabulation of a quantile-head backend.
 
     Mixed in before :class:`~lazy.models.ContextEnsembleEstimator`, whose
-    ``native_grid_`` it uses and whose ``_before_fit``, ``_native_grid`` and
-    ``_tabulate`` it overrides. The native grid has equal-width bins across
-    the range of every context target (bagged or not), padded on each side
-    for the quantiles to extrapolate into. Tabulating a row that puts
-    noticeable probability outside it warns with a
-    :class:`~lazy.models.GridCoverageWarning`.
+    ``native_grid_`` it uses and whose ``_before_fit``, ``_after_fit``,
+    ``_native_grid`` and ``_tabulate`` it overrides. The native grid has
+    equal-width bins across the range of every context target (bagged or
+    not), padded on each side for the quantiles to extrapolate into.
+    Tabulating a row that puts noticeable probability outside it warns with
+    a :class:`~lazy.models.GridCoverageWarning`.
 
     The backend mixes it in before the base class and declares
     ``native_output = "quantiles"``. Its ``_predict_group`` returns a
     :class:`~lazy.distributions.QuantileDistribution` at the levels of
     :func:`quantile_levels`. A backend that overrides ``_before_fit`` calls
-    this one too. The progress bar shows the backend's ``n_quantiles_``, if
+    this one too, and so does one that declares ``n_quantiles`` and overrides
+    ``_after_fit``. The progress bar shows the backend's ``n_quantiles_``, if
     it sets one.
+
+    Attributes:
+        n_quantiles: How many quantiles the model returns per row, which the
+            fit of a regression records as ``n_quantiles_``; None for a
+            backend that records the count itself.
 
     Typical usage example::
 
@@ -119,20 +125,29 @@ class QuantileHead:
             lazy.models.QuantileHead, lazy.models.ContextEnsembleEstimator
         ):
             native_output = "quantiles"
+            n_quantiles = 999
             ...
     """
+
+    n_quantiles: ClassVar[int | None] = None
 
     # The whole context's target range, recorded at fit for the grid.
     _support: tuple[float, float]
 
     # Provided by ContextEnsembleEstimator; declared for the type checker.
     native_grid_: grid_lib.Grid
+    _classifies: Callable[[], bool]
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         super()._before_fit(X, y)  # type: ignore[misc]  # The next class's.
         # The native grid spans every context target, not only those some
         # bag happened to draw.
         self._support = (float(np.min(y)), float(np.max(y)))
+
+    def _after_fit(self) -> None:
+        super()._after_fit()  # type: ignore[misc]  # The next class's.
+        if self.n_quantiles is not None and not self._classifies():
+            self.n_quantiles_ = self.n_quantiles
 
     def _native_grid(self) -> grid_lib.Grid:
         # The base class fits a constant target itself, so high > low.

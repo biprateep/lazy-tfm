@@ -63,9 +63,6 @@ _CACHE_MEMORY_FRACTION = 0.8
 as upstream allows.
 """
 
-_N_QUANTILES = 999
-"""The quantiles the regression head returns per row, for both versions."""
-
 _PINNED_RECIPE: dict[str, Any] = {
     # The soft clip after the transform, in standard deviations.
     "outlier_threshold": 4.0,
@@ -184,6 +181,7 @@ class EXAONEQuantile(
     extra = "exaone"
     pinned_source = _exaone_source.SOURCE
     native_output = "quantiles"
+    n_quantiles = 999  # For both versions.
     # Upstream's power and robust transforms are fitted on z-scored and
     # clipped columns and are not the uniform transforms of those names;
     # lazy applies those names itself.
@@ -275,8 +273,7 @@ class EXAONEQuantile(
         return "its float16 pass needs FlashAttention, which this GPU lacks"
 
     def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
+        super()._after_fit()
         if self.kv_cache_:
             self._record_caches()
 

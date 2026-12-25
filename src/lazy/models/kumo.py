@@ -165,12 +165,6 @@ _PINNED_RECIPE: dict[str, Any] = {
 auto transforms.
 """
 
-_N_QUANTILES = 999
-"""The quantiles upstream's regression head returns per row, at the levels 0.001
-to 0.999 (``num_quantiles`` of sdm.models.KumoTabular at REPOSITORY_COMMIT, the
-same for every size).
-"""
-
 # Features in float64 and targets in float32, as upstream is handed them.
 _Array: TypeAlias = npt.NDArray[np.floating[Any]]
 
@@ -287,6 +281,9 @@ class KumoQuantile(
     extra = "kumo"
     upstream_package = "sdm"
     native_output = "quantiles"
+    # At the levels 0.001 to 0.999 (num_quantiles of sdm.models.KumoTabular at
+    # REPOSITORY_COMMIT, the same for every size).
+    n_quantiles = 999
     # The network fills NaN itself; the pass standardizes around it.
     differentiable_missing = True
     # Kumo's power, robust and rank transforms are fitted on z-scored and
@@ -412,10 +409,6 @@ class KumoQuantile(
             "network uses, so its predictions would be wrong (this Python "
             f"reads {read} from platform.mac_ver())"
         )
-
-    def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
 
     def _make_group(
         self,

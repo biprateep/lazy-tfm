@@ -88,11 +88,6 @@ from lazy.models import _quantile_head
 
 __all__ = ["CausiloQuantile"]
 
-_N_QUANTILES = 999
-"""The quantiles upstream's regression head returns per row, at the levels 0.001
-to 0.999 (``outputs`` in both checkpoints' config.json).
-"""
-
 _MEMBER_BATCH = 1
 """The members that Causilo's differentiable pass runs together.
 
@@ -230,6 +225,8 @@ class CausiloQuantile(
     extra = "causilo"
     upstream_package = "causilo"
     native_output = "quantiles"
+    # At the levels 0.001 to 0.999 (outputs in both checkpoints' config.json).
+    n_quantiles = 999
     native_transforms = {"none": "none"}
     supports_native_bagging = False
     member_combination = "quantile_average"
@@ -303,10 +300,6 @@ class CausiloQuantile(
                 "autocast, so mixed_precision=False cannot be honoured"
             )
         return None
-
-    def _after_fit(self) -> None:
-        if not self._classifies():
-            self.n_quantiles_ = _N_QUANTILES
 
     def _fit_class_group(
         self,

@@ -22,7 +22,7 @@ from lazy.models import exaone
 LAZY_SEAMS = (
     "lazy.models._exaone_engine.Engine",
     "lazy.models._exaone_source.SOURCE.load",
-    "lazy.models.exaone._N_QUANTILES",
+    "lazy.models.exaone.EXAONEQuantile.n_quantiles",
 )
 """The private lazy names that :func:`install` replaces."""
 
@@ -108,7 +108,7 @@ def install(monkeypatch, recorder):
         {
             "lazy.models._exaone_engine.Engine": Engine,
             "lazy.models._exaone_source.SOURCE.load": lambda: _SOURCE,
-            "lazy.models.exaone._N_QUANTILES": SPREAD.size,
+            "lazy.models.exaone.EXAONEQuantile.n_quantiles": SPREAD.size,
         },
     )
     return exaone.EXAONEQuantile
