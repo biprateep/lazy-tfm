@@ -40,6 +40,35 @@ its place. NVIDIA pretrained it on tables of up to 60,000 rows, beyond which
 `lazy` warns. Of the models in `lazy`, its weights are the only ones above 100
 million parameters that allow commercial use.
 
+When TabPFN-3.5 is too slow, we recommend the Fast weights of EXAONE Tabular
+with a single member, for research and education (the only uses that their
+license allows):
+
+```python
+model = lazy.LazyModel("exaone", version="v1.5-fast", n_estimators=1)
+```
+
+LG AI Research runs these weights with one member. With the 8 members that
+`lazy` runs by default, they take as long as the default Base weights. To fit
+on 10,000 random rows of DC1 and predict 10,000 others, the single member took
+0.85 s, against 10.9 s for TabPFN-3.5 with its 8 members and 4.5 s with one.
+Its CRPS was the same as that of TabPFN-3.5 with 8 members on average over six
+datasets with 10,000 context rows (the ratio was between 0.98 and 1.02 on
+each). On 12 datasets with at most 1,024 context rows, it was lower on eight
+and at most 1% higher on the other four (three random splits of each dataset,
+one GB10 GPU, lazy commit da5c278).
+
+On a GPU, EXAONE Tabular runs in float16 by default, which rounds its quantiles
+so that many neighboring quantiles become equal. The density is computed from
+the gaps between them, so the NLL of the single member was on average 0.70
+higher (worse) than that of TabPFN-3.5 on the six larger datasets. When the
+density itself matters, we recommend passing `mixed_precision=False` too, with
+which the NLL was 0.09 higher and the DC1 run took 3.8 s.
+
+Kumo Tabular Large, whose weights allow commercial use, took 1.4 s on DC1 with
+a single member. Its CRPS at 10,000 context rows was on average 1% lower than
+that of TabPFN-3.5, and its NLL was 0.79 higher, mostly for the same reason.
+
 ## On a CPU
 
 On a CPU, TabPFN-3.5 is slow, and TabPFN itself refuses CPU contexts larger
