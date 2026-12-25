@@ -38,19 +38,12 @@ class Fitted:
 
     Attributes:
         context: The context, a :class:`lazy.models._exaone_engine.Context`.
-        means: The mean response of each class's rows, None in a regression.
         cached: Whether the engine recorded its key/value caches.
     """
 
-    def __init__(self, context, classifies):
+    def __init__(self, context):
         self.context = context
-        self.means = None
         self.cached = False
-        if classifies:
-            signal = fakes.response(context.X, context.X)
-            self.means = np.array(
-                [signal[context.y == k].mean() for k in np.unique(context.y)]
-            )
 
 
 class Engine:
@@ -72,7 +65,7 @@ class Engine:
         self.recorder.add(
             context.seed, rows=fakes.row_ids(context.X), y=np.array(context.y)
         )
-        return Fitted(context, self.classifies)
+        return Fitted(context)
 
     def record(self, fitted):
         fitted.cached = True
@@ -84,10 +77,10 @@ class Engine:
         return 10**9
 
     def predict(self, fitted, X):
-        signal = fakes.response(X, fitted.context.X)[:, None]
+        context = fitted.context
         if self.classifies:
-            return -4.0 * (signal - fitted.means) ** 2
-        return signal + SPREAD
+            return fakes.class_logits(X, context.X, context.y)
+        return fakes.response(X, context.X)[:, None] + SPREAD
 
 
 _SOURCE = types.SimpleNamespace(

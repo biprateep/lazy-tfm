@@ -153,6 +153,24 @@ def response(queries, context):
     return np.tanh(np.nan_to_num((signal - centre) / spread))
 
 
+def class_logits(queries, context, codes):
+    """A fake classifier's logits: a class by the mean answer of its rows.
+
+    Args:
+        queries: Query features, shape ``(n_queries, n_features)``.
+        context: The member's context features, shape
+            ``(n_rows, n_features)``.
+        codes: The context rows' classes, shape ``(n_rows,)``.
+
+    Returns:
+        Logits of the classes in ``codes``, in sorted order, shape
+        ``(n_queries, n_classes)``.
+    """
+    signal = response(context, context)
+    means = np.array([signal[codes == k].mean() for k in np.unique(codes)])
+    return -4.0 * (response(queries, context)[:, None] - means) ** 2
+
+
 def bucket_logits(signal, n_buckets):
     """Logits over ``n_buckets`` buckets that peak where ``signal`` says.
 

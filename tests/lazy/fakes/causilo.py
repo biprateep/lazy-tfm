@@ -93,26 +93,18 @@ class Classifier(_BaseFakeEstimator):
     def fit(self, X, y, sample_count=None):
         assert sample_count is None
         y_arr = np.asarray(y)
-        self.classes_, codes = np.unique(y_arr, return_inverse=True)
+        self.classes_, self.codes_ = np.unique(y_arr, return_inverse=True)
         codec = True if len(self.classes_) > 10 else None
-        features = self._fit_state(X, y, codec=codec, classes=self.classes_)
-        self.means_ = np.array(
-            [
-                fakes.response(features[codes == k], features).mean()
-                for k in range(len(self.classes_))
-            ]
-        )
+        self._fit_state(X, y, codec=codec, classes=self.classes_)
         return self
 
     def predict_logits(self, X):
         if len(self.classes_) > 10:
             raise NotImplementedError("ECOC logits are not supported")
-        signal = fakes.response(_numeric(X), self.context_)
-        return -4.0 * (signal[:, None] - self.means_) ** 2
+        return fakes.class_logits(_numeric(X), self.context_, self.codes_)
 
     def predict_proba(self, X):
-        signal = fakes.response(_numeric(X), self.context_)
-        logits = -4.0 * (signal[:, None] - self.means_) ** 2
+        logits = fakes.class_logits(_numeric(X), self.context_, self.codes_)
         logits -= logits.max(axis=-1, keepdims=True)
         exp = np.exp(logits)
         return exp / exp.sum(axis=-1, keepdims=True)
