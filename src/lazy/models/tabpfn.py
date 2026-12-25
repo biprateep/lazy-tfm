@@ -58,7 +58,6 @@ import dataclasses
 import functools
 import io
 import itertools
-import math
 import os
 import pathlib
 import pickle
@@ -1095,15 +1094,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         del context_moves
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        full = torch.full(
-            (len(query), self._group_n_classes()),
-            -math.inf,
-            dtype=torch.float64,
-        )
         present, local_y = np.unique(y, return_inverse=True)
         if present.size < 2:
-            full[:, int(present[0])] = 0.0
-            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+            return self._all_class_categorical(len(query), present, 0.0)
         (config,) = handle.inference_config_.PREPROCESS_TRANSFORMS
         if X.shape[1] > config.max_features_per_estimator:
             raise ValueError(
@@ -1176,15 +1169,13 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 return_raw_logits=True,
             )
         temperature = self._temperature()
-        full[:, np.asarray(present, dtype=np.intp)] = (
-            _differentiable.mean_of_softmaxes(
-                [
-                    (member.cpu().double() / temperature).log_softmax(-1)
-                    for member in raw
-                ]
-            )
+        pooled = _differentiable.mean_of_softmaxes(
+            [
+                (member.cpu().double() / temperature).log_softmax(-1)
+                for member in raw
+            ]
         )
-        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        return self._all_class_categorical(len(query), present, pooled)
 
     def _forward_group(
         self,

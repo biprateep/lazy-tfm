@@ -64,7 +64,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import math
 import pathlib
 import threading
 from typing import Any
@@ -467,20 +466,11 @@ class CausiloQuantile(
     ) -> _differentiable.TorchCategorical:
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
-        full = torch.full(
-            (len(query), self._group_n_classes()),
-            -math.inf,
-            dtype=torch.float64,
-        )
         present = np.unique(y)
-        if handle.constant_class is not None or present.size < 2:
-            c = (
-                handle.constant_class
-                if handle.constant_class is not None
-                else int(present[0])
-            )
-            full[:, c] = 0.0
-            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        if handle.constant_class is not None:
+            present = np.array([handle.constant_class])
+        if present.size < 2:
+            return self._all_class_categorical(len(query), present, 0.0)
         release = self._release()
         network = self._network()
         _differentiable.frozen(network)
@@ -554,9 +544,9 @@ class CausiloQuantile(
             )
             aligned.append(member_out[:, cols].cpu().double())
         logits = torch.stack(aligned, dim=0).mean(dim=0)
-        classes = np.asarray(handle.regressor.classes_, dtype=np.intp)
-        full[:, classes] = logits
-        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        return self._all_class_categorical(
+            len(query), handle.regressor.classes_, logits
+        )
 
     def _forward_group(
         self,

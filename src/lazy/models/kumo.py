@@ -56,7 +56,6 @@ import contextlib
 import copy
 import dataclasses
 import functools
-import math
 import pathlib
 import platform
 import re
@@ -584,15 +583,9 @@ class KumoQuantile(
         import torch  # noqa: PLC0415 - torch comes with the extra.
         from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
-        full = torch.full(
-            (len(query), self._group_n_classes()),
-            -math.inf,
-            dtype=torch.float64,
-        )
         present = np.unique(y)
         if present.size < 2:
-            full[:, int(present[0])] = 0.0
-            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+            return self._all_class_categorical(len(query), present, 0.0)
         y_codes = np.asarray(y, dtype=np.int64)
         values = X.detach().cpu().numpy()
         # Differentiable pass requires float64, so run on CPU when the device
@@ -711,23 +704,16 @@ class KumoQuantile(
         # Each member's output names its original class columns in shifted
         # order; reorder by column id to align and average without
         # inverse_transform_target (which handles regression only).
-        present_cols = np.sort(
-            np.array(
-                [int(column) for column in outs[0].numerical_columns],
-                dtype=np.intp,
-            )
-        )
         member_scores = []
         for out in outs:
             cols = list(out.numerical_columns)
-            order = [cols.index(str(int(col))) for col in present_cols]
+            order = [cols.index(str(code)) for code in present]
             tensor = out.numerical[..., order].cpu().double()
             if tensor.ndim == 3:
                 tensor = tensor.squeeze(0)
             member_scores.append(tensor)
         scores = torch.stack(member_scores, dim=0).mean(dim=0)
-        full[:, present_cols] = scores
-        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        return self._all_class_categorical(len(query), present, scores)
 
     def _forward_members(
         self,

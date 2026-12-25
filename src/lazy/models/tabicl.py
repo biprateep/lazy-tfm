@@ -991,15 +991,9 @@ class TabICLQuantile(
         del group  # Unused: the handle holds the group's classifiers.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        full = torch.full(
-            (len(query), self._group_n_classes()),
-            -math.inf,
-            dtype=torch.float64,
-        )
         present, local_y = np.unique(y, return_inverse=True)
         if present.size < 2:
-            full[:, int(present[0])] = 0.0
-            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+            return self._all_class_categorical(len(query), present, 0.0)
         cached = self._caches_context(X)
         n_present = int(present.size)
         run_weights = _runs(handle, members)
@@ -1071,10 +1065,8 @@ class TabICLQuantile(
                 avg = avg + member_out[..., pattern]
             avg = avg / len(chosen_patterns)
             pooled = pooled + (weight / total_weight) * avg.cpu().double()
-        full[:, np.asarray(present, dtype=np.intp)] = (
-            pooled / self._temperature()
-        )
-        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        logits = pooled / self._temperature()
+        return self._all_class_categorical(len(query), present, logits)
 
     def _forward_group(
         self,

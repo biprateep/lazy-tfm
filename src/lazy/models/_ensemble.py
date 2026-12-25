@@ -873,16 +873,19 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         Args:
             handle: What :meth:`_fit_class_group` returned for the group.
             X: Prepared context features on the graph, shape (n_rows, p).
-            y: Integer class codes in ``[0, n_classes_)``, shape (n_rows,).
+            y: Integer class codes below :meth:`_group_n_classes`, shape
+                (n_rows,).
             query: Prepared query features on the graph, shape (n_queries, p).
             group: The group's member specification.
             context_moves: Whether ``X`` differs from the context at fit.
             members: Zero-based positions within ``group`` to run, or None.
 
         Returns:
-            Log-probabilities or logits over all ``n_classes_`` columns as
-            a :class:`~lazy.models._differentiable.TorchCategorical`, with
-            ``-inf`` in classes absent from the group.
+            Log-probabilities or logits over all :meth:`_group_n_classes`
+            columns as a
+            :class:`~lazy.models._differentiable.TorchCategorical`, with
+            ``-inf`` in classes absent from the group, which
+            :meth:`_all_class_categorical` fills in.
 
         Raises:
             NotImplementedError: Unless the backend implements it.
@@ -1012,11 +1015,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         if classifies and codebook is not None and slots is not None:
             use_ecoc = True
             group_sources = slots
-            limit = self._group_n_classes()
         else:
             use_ecoc = False
             group_sources = self.handles_
-            limit = 0
         for source, group, fitted, clipper in zip(
             group_sources,
             self.member_groups_,
@@ -1049,7 +1050,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     self._differentiable_ecoc_group(
                         source,
                         codebook,
-                        limit,
                         X_prepared,
                         y_codes,
                         query_prepared,
@@ -1109,7 +1109,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self,
         group_slots: Sequence[tuple[str, int]],
         codebook: _typing.IntArray,
-        limit: int,
         X_prepared: Any,
         y_codes: _typing.IntArray,
         query_prepared: Any,
@@ -1123,7 +1122,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             group_slots: Per-task slot entries ``("constant", code)`` or
                 ``("handle", handle_index)`` matching the rows of ``codebook``.
             codebook: Integer ECOC codebook of shape ``(n_tasks, n_classes)``.
-            limit: Per-task class capacity ``M`` seen by each native group.
             X_prepared: Prepared context feature tensor for this group, shape
                 ``(n_group_rows, n_group_features)``.
             y_codes: Integer class codes for ``X_prepared``, shape
@@ -1140,16 +1138,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             Decoded :class:`~lazy.models._differentiable.TorchCategorical` over
             all ``n_classes`` classes.
         """
-        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
-
         task_log_probs: list[Any] = []
-        n_queries = len(query_prepared)
         for task_index, (kind, value) in enumerate(group_slots):
             if kind == "constant":
-                log_probs = torch.full(
-                    (n_queries, limit), -math.inf, dtype=torch.float64
+                task_cat = self._all_class_categorical(
+                    len(query_prepared), value, 0.0
                 )
-                log_probs[:, value] = 0.0
             else:
                 y_task = _ecoc.encode(codebook, y_codes, task_index)
                 task_group = dataclasses.replace(
@@ -1163,9 +1157,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     task_group,
                     **some,
                 )
-                log_probs = task_cat._normalized()  # noqa: SLF001 - normalizer.
-            task_log_probs.append(log_probs)
-        decoded = _ecoc.decode_torch(codebook, limit, task_log_probs)
+            task_log_probs.append(task_cat._normalized())  # noqa: SLF001 - normalizer.
+        decoded = _ecoc.decode_torch(
+            codebook, self._group_n_classes(), task_log_probs
+        )
         return _differentiable.TorchCategorical(decoded, ordered=self.ordered_)
 
     def _chosen_members(self, members: Sequence[int]) -> set[int]:
@@ -1947,6 +1942,25 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         full = np.full((n_rows, self._group_n_classes()), -np.inf)
         full[:, np.asarray(present, dtype=np.intp)] = logits
         return full
+
+    def _all_class_categorical(
+        self, n_rows: int, present: Any, logits: Any
+    ) -> _differentiable.TorchCategorical:
+        """:meth:`_all_class_logits` on torch's autograd graph.
+
+        The arguments are the same, with ``logits`` a float64 torch tensor on
+        the CPU, or 0.
+
+        Returns:
+            The class distribution, with the gradients of ``logits``.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        full = torch.full(
+            (n_rows, self._group_n_classes()), -math.inf, dtype=torch.float64
+        )
+        full[:, np.asarray(present, dtype=np.intp)] = logits
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
 
     def _iter_group_handles(
         self,

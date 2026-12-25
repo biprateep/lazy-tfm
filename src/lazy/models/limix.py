@@ -48,7 +48,6 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
-import math
 import pathlib
 from typing import Any
 
@@ -432,17 +431,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         members: Sequence[int] | None = None,
     ) -> _differentiable.TorchCategorical:
         del context_moves
-        import torch  # noqa: PLC0415 - an optional, heavy extra.
-
-        full = torch.full(
-            (len(query), self._group_n_classes()),
-            -math.inf,
-            dtype=torch.float64,
-        )
         present, local_y = np.unique(y, return_inverse=True)
         if present.size < 2:
-            full[:, int(present[0])] = 0.0
-            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+            return self._all_class_categorical(len(query), present, 0.0)
         temperature = self._temperature()
         network = self._network()
         _differentiable.frozen(network)
@@ -498,8 +489,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             log_probabilities.append(
                 scaled[..., permutation].log_softmax(dim=-1)
             )
-        full[:, present] = _differentiable.mean_of_softmaxes(log_probabilities)
-        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        pooled = _differentiable.mean_of_softmaxes(log_probabilities)
+        return self._all_class_categorical(len(query), present, pooled)
 
     def _forward_group(
         self,
