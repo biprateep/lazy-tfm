@@ -46,16 +46,26 @@ def _pypi_version(package: str) -> str:
         return json.load(response)["info"]["version"]
 
 
-def _git_head(url: str) -> str:
-    """The commit at the head of the default branch of the repository."""
+def _git_head(url: str, pinned: str) -> str:
+    """The commit at the head of the branch that a pin follows.
+
+    Args:
+        url: The repository.
+        pinned: The pinned commit.
+
+    Returns:
+        ``pinned`` while it is the head of any branch, such as the release
+        branch of EXAONE Tabular, else the head of the default branch.
+    """
     out = subprocess.run(
-        ["git", "ls-remote", url, "HEAD"],
+        ["git", "ls-remote", url, "HEAD", "refs/heads/*"],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     ).stdout
-    return out.split()[0]
+    heads = {ref: commit for commit, ref in map(str.split, out.splitlines())}
+    return pinned if pinned in heads.values() else heads["HEAD"]
 
 
 def _file_hash(
@@ -188,7 +198,7 @@ def _packages() -> list[str]:
         status = _status(locked[package], latest)
         lines.append(_row(package, locked[package], latest, status))
     for package, (url, rev) in sorted(git.items()):
-        head = _git_head(url)
+        head = _git_head(url, rev)
         lines.append(_row(package, rev[:7], head[:7], _status(rev, head)))
     return lines
 
