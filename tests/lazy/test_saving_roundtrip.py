@@ -688,11 +688,13 @@ def test_missing_limix_source_error_names_repo_commit_and_command(
 ):
     monkeypatch.delenv("LAZY_LIMIX_SRC", raising=False)
     monkeypatch.delenv("LIMIX_SRC", raising=False)
-    monkeypatch.setattr(_limix_source, "_installed", lambda: None)
-    monkeypatch.setattr(_limix_source, "cache_dir", lambda: tmp_path / "limix")
+    monkeypatch.setattr(_limix_source.SOURCE, "_installed", lambda: None)
+    monkeypatch.setattr(
+        _limix_source.SOURCE, "cache_dir", lambda: tmp_path / "limix"
+    )
     with pytest.raises(ImportError) as exc_info:
-        _limix_source.locate(download=False)
+        _limix_source.SOURCE.locate(download=False)
     msg = str(exc_info.value)
-    assert _limix_source.REPOSITORY in msg
-    assert _limix_source.LIMIX_COMMIT in msg
+    assert _limix_source.SOURCE.repository in msg
+    assert _limix_source.SOURCE.commit in msg
     assert 'lazy.download_checkpoint("limix")' in msg

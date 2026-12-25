@@ -19,13 +19,13 @@ import pytest
 
 from lazy.models import _hub
 from lazy.models import _limix_source
+from lazy.models import _pinned_source
 
 _ALIAS = "lazy.models._limix_ext"
 
 
 # The subtrees' places in LimiX's source, which holds them under ldm_limix/.
 _MODEL = ("ldm_limix", "model", "v2_0")
-_INFERENCE = ("ldm_limix", "inference", "v2_0")
 
 
 def _fake_source(
@@ -63,14 +63,16 @@ def _not_installed(name):
 
 @pytest.fixture
 def clean_env(monkeypatch, tmp_path):
-    for name in (*_limix_source.ENV_VARS, "HF_HUB_OFFLINE"):
+    for name in (*_limix_source.SOURCE.env_vars, "HF_HUB_OFFLINE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "cache"))
     # Loading registers aliases process-wide; isolate each test from them.
     for name in [m for m in sys.modules if m.startswith(_ALIAS)]:
         monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setattr(_limix_source, "_loaded", {})
-    monkeypatch.setattr(_limix_source, "_ignored", set())
+    monkeypatch.setattr(_limix_source.SOURCE, "_loaded", None)
+    monkeypatch.setattr(_limix_source.SOURCE, "_ignored", set())
+    # The stand-in source needs none of LimiX's dependencies.
+    monkeypatch.setattr(_limix_source.SOURCE, "dependencies", frozenset())
     monkeypatch.setattr(
         _limix_source,
         "has_triton",
@@ -79,9 +81,9 @@ def clean_env(monkeypatch, tmp_path):
     # The stand-in source plays the pinned commit's code.
     reference = _fake_source(tmp_path / "reference")
     monkeypatch.setattr(
-        _limix_source,
-        "LIMIX_MANIFEST",
-        _limix_source._manifest(_limix_source._files(reference)),
+        _limix_source.SOURCE,
+        "manifest",
+        _pinned_source.manifest_of(_limix_source.SOURCE.files(reference)),
     )
     try:
         yield monkeypatch
@@ -93,18 +95,22 @@ def clean_env(monkeypatch, tmp_path):
 def test_an_environment_variable_names_the_source(clean_env, tmp_path):
     root = _fake_source(tmp_path / "LimiX")
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
-    source = _limix_source.locate()
+    source = _limix_source.SOURCE.locate()
     assert source.root == root.resolve()
     assert source.origin == "$LAZY_LIMIX_SRC"
     assert source.commit is None  # not a git checkout
 
 
 def test_the_package_label_says_where_the_code_came_from(tmp_path):
-    checkout = _limix_source.Source(tmp_path, "abc123", "$LAZY_LIMIX_SRC")
-    unknown = _limix_source.Source(tmp_path, None, "$LIMIX_SRC")
-    installed = _limix_source.Source(tmp_path, "abc123", "installed LimiX 2.0")
-    cached = _limix_source.Source(
-        tmp_path, "abc123", _limix_source.CACHE_ORIGIN
+    checkout = _pinned_source.Source(
+        "LimiX", tmp_path, "abc123", "$LAZY_LIMIX_SRC"
+    )
+    unknown = _pinned_source.Source("LimiX", tmp_path, None, "$LIMIX_SRC")
+    installed = _pinned_source.Source(
+        "LimiX", tmp_path, "abc123", "installed LimiX 2.0"
+    )
+    cached = _pinned_source.Source(
+        "LimiX", tmp_path, "abc123", _pinned_source.CACHE_ORIGIN
     )
     assert checkout.package == "LimiX (source checkout at abc123)"
     assert unknown.package == "LimiX (source checkout at unknown commit)"
@@ -117,17 +123,17 @@ def test_lazy_limix_src_wins_over_limix_src(clean_env, tmp_path):
     second = _fake_source(tmp_path / "second")
     clean_env.setenv("LIMIX_SRC", str(second))
     clean_env.setenv("LAZY_LIMIX_SRC", str(first))
-    assert _limix_source.locate().root == first.resolve()
+    assert _limix_source.SOURCE.locate().root == first.resolve()
 
 
 def test_a_directory_without_the_code_is_refused(clean_env, tmp_path):
     clean_env.setenv("LIMIX_SRC", str(tmp_path))
     with pytest.raises(ImportError, match="does not hold LimiX"):
-        _limix_source.locate()
+        _limix_source.SOURCE.locate()
 
 
 def test_with_no_source_the_pinned_archive_is_downloaded(clean_env, tmp_path):
-    clean_env.setattr(_limix_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
     urls = []
 
     def urlopen(url, timeout):
@@ -135,42 +141,42 @@ def test_with_no_source_the_pinned_archive_is_downloaded(clean_env, tmp_path):
         urls.append(url)
         return io.BytesIO(_archive(tmp_path))
 
-    clean_env.setattr(_limix_source.urllib.request, "urlopen", urlopen)
-    source = _limix_source.locate()
-    assert urls == [_limix_source.ARCHIVE]
+    clean_env.setattr(_pinned_source.urllib.request, "urlopen", urlopen)
+    source = _limix_source.SOURCE.locate()
+    assert urls == [_limix_source.SOURCE.archive]
     assert source.root == tmp_path / "cache" / "limix" / (
-        _limix_source.LIMIX_COMMIT
+        _limix_source.SOURCE.commit
     )
-    assert source.commit == _limix_source.LIMIX_COMMIT
-    assert source.origin == _limix_source.CACHE_ORIGIN
-    assert _limix_source.locate().root == source.root
+    assert source.commit == _limix_source.SOURCE.commit
+    assert source.origin == _pinned_source.CACHE_ORIGIN
+    assert _limix_source.SOURCE.locate().root == source.root
     assert len(urls) == 1  # downloaded once
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # the pinned commit: no warning
-        assert _limix_source.load().loading.VALUE == 7
+        assert _limix_source.SOURCE.load().loading.VALUE == 7
 
 
 @pytest.mark.parametrize("offline", ["argument", "HF_HUB_OFFLINE"])
 def test_an_offline_lookup_does_not_download(clean_env, offline):
-    clean_env.setattr(_limix_source.metadata, "distribution", _not_installed)
-    clean_env.setattr(_limix_source, "fetch", pytest.fail)
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(_limix_source.SOURCE, "fetch", pytest.fail)
     if offline == "HF_HUB_OFFLINE":
         clean_env.setenv("HF_HUB_OFFLINE", "1")
     with pytest.raises(ImportError, match="downloading it is off"):
-        _limix_source.locate(download=offline == "HF_HUB_OFFLINE")
+        _limix_source.SOURCE.locate(download=offline == "HF_HUB_OFFLINE")
 
 
 def test_a_failed_download_says_how_to_get_the_source(clean_env):
-    clean_env.setattr(_limix_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
 
     def urlopen(url, timeout):
         raise urllib.error.URLError("no network")
 
-    clean_env.setattr(_limix_source.urllib.request, "urlopen", urlopen)
+    clean_env.setattr(_pinned_source.urllib.request, "urlopen", urlopen)
     with pytest.raises(ImportError, match="LAZY_LIMIX_SRC") as caught:
-        _limix_source.locate()
+        _limix_source.SOURCE.locate()
     assert "no network" in str(caught.value)
-    assert not _limix_source.cache_dir().exists()
+    assert not _limix_source.SOURCE.cache_dir().exists()
 
 
 def test_load_uses_private_names_and_warns_on_another_commit(
@@ -178,21 +184,21 @@ def test_load_uses_private_names_and_warns_on_another_commit(
 ):
     clean_env.setenv("LAZY_LIMIX_SRC", str(_fake_source(tmp_path / "L")))
     with pytest.warns(_limix_source.LimiXSourceWarning, match="unknown"):
-        limix = _limix_source.load()
+        limix = _limix_source.SOURCE.load()
     assert limix.loading.VALUE == 7  # relative imports resolve inside it
     assert limix.loading.__name__ == f"{_ALIAS}.model.loading"
     assert limix.preprocess.STEP == 1
     assert "model" not in sys.modules or not hasattr(
         sys.modules["model"], "VALUE"
     )
-    assert _limix_source.load() is limix  # loaded once
+    assert _limix_source.SOURCE.load() is limix  # loaded once
 
 
 def test_a_source_from_before_ldm_limix_still_loads(clean_env, tmp_path):
     root = _fake_source(tmp_path / "L", top_level=True)
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
     with pytest.warns(_limix_source.LimiXSourceWarning, match="unknown"):
-        limix = _limix_source.load()
+        limix = _limix_source.SOURCE.load()
     assert limix.loading.VALUE == 7
     assert limix.loading.__name__ == f"{_ALIAS}.model.loading"
 
@@ -214,25 +220,21 @@ def test_an_installed_limix_is_found_under_either_name(
             raise metadata.PackageNotFoundError(asked)
         return installed
 
-    clean_env.setattr(_limix_source.metadata, "distribution", distribution)
-    source = _limix_source.locate(download=False)
+    clean_env.setattr(_pinned_source.metadata, "distribution", distribution)
+    source = _limix_source.SOURCE.locate(download=False)
     assert source.root == root
     assert source.package == f"{name} 2.0.0"
 
 
-@pytest.mark.parametrize("module", ["kditransform", "einops"])
-def test_a_missing_dependency_says_how_to_install_it(
-    clean_env, tmp_path, module
+@pytest.mark.parametrize("module", ["torch", "kditransform", "einops"])
+def test_a_missing_dependency_says_how_to_install_it_before_a_download(
+    clean_env, module
 ):
-    root = _fake_source(tmp_path / "L")
-    root.joinpath(*_INFERENCE, "preprocess.py").write_text(f"import {module}\n")
-    clean_env.setenv("LAZY_LIMIX_SRC", str(root))
+    clean_env.setattr(_limix_source.SOURCE, "dependencies", {module})
+    clean_env.setattr(_limix_source.SOURCE, "locate", pytest.fail)
     clean_env.setitem(sys.modules, module, None)  # as if not installed
-    with (
-        pytest.warns(_limix_source.LimiXSourceWarning),
-        pytest.raises(ImportError, match=r"lazy-tfm\[limix\]") as caught,
-    ):
-        _limix_source.load()
+    with pytest.raises(ImportError, match=r"lazy-tfm\[limix\]") as caught:
+        _limix_source.SOURCE.load()
     assert repr(module) in str(caught.value)
 
 
@@ -269,7 +271,7 @@ def test_limix_imports_triton_whether_or_not_it_is_installed(
     for name, module in [("triton", triton), (tl.__name__, tl)]:
         clean_env.setitem(sys.modules, name, module if installed else None)
     with pytest.warns(_limix_source.LimiXSourceWarning):
-        limix = _limix_source.load()
+        limix = _limix_source.SOURCE.load()
     assert _limix_source.has_triton() is installed
     assert limix.loading.kernel(5, 8) == 5
     if installed:
@@ -281,44 +283,53 @@ def test_limix_imports_triton_whether_or_not_it_is_installed(
     assert sys.modules["triton"] is (triton if installed else None)
 
 
-def test_other_missing_modules_are_not_reworded(clean_env, tmp_path):
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("import lazy_no_such_module", "lazy_no_such_module"),
+        # As a torch that is installed but broken raises it.
+        ("raise ImportError('libtorch.so: cannot open')", "libtorch.so"),
+    ],
+)
+def test_an_import_error_of_the_source_is_not_reworded(
+    clean_env, tmp_path, statement, message
+):
     root = _fake_source(tmp_path / "L")
-    root.joinpath(*_MODEL, "loading.py").write_text(
-        "import lazy_no_such_module\n"
-    )
+    root.joinpath(*_MODEL, "loading.py").write_text(f"{statement}\n")
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
     with (
         pytest.warns(_limix_source.LimiXSourceWarning),
-        pytest.raises(ModuleNotFoundError, match="lazy_no_such_module"),
+        pytest.raises(ImportError, match=message) as caught,
     ):
-        _limix_source.load()
+        _limix_source.SOURCE.load()
+    assert "lazy-tfm" not in str(caught.value)
 
 
 def test_load_finds_the_source_once(clean_env, tmp_path):
     clean_env.setenv("LAZY_LIMIX_SRC", str(_fake_source(tmp_path / "L")))
     with pytest.warns(_limix_source.LimiXSourceWarning):
-        first = _limix_source.load()
+        first = _limix_source.SOURCE.load()
     calls = []
-    clean_env.setattr(_limix_source, "locate", lambda: calls.append(1))
-    assert _limix_source.load() is first
+    clean_env.setattr(_limix_source.SOURCE, "locate", lambda: calls.append(1))
+    assert _limix_source.SOURCE.load() is first
     assert not calls
 
 
 def test_switching_the_source_mid_process_warns(clean_env, tmp_path):
     clean_env.setenv("LAZY_LIMIX_SRC", str(_fake_source(tmp_path / "one")))
     with pytest.warns(_limix_source.LimiXSourceWarning, match="unknown"):
-        first = _limix_source.load()
+        first = _limix_source.SOURCE.load()
     other = _fake_source(tmp_path / "two")
     clean_env.setenv("LAZY_LIMIX_SRC", str(other))
     with pytest.warns(_limix_source.LimiXSourceWarning, match="another"):
-        assert _limix_source.load() is first
+        assert _limix_source.SOURCE.load() is first
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert _limix_source.load() is first  # warned once
+        assert _limix_source.SOURCE.load() is first  # warned once
 
 
 def test_the_checkpoint_helpers_cover_the_source(clean_env, tmp_path):
-    clean_env.setattr(_limix_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
     clean_env.setattr(
         _hub.Checkpoint, "download", lambda self, **kwargs: tmp_path
     )
@@ -328,7 +339,7 @@ def test_the_checkpoint_helpers_cover_the_source(clean_env, tmp_path):
     )
     assert not _hub.is_cached("limix")  # the weights alone are not enough
     clean_env.setattr(
-        _limix_source.urllib.request,
+        _pinned_source.urllib.request,
         "urlopen",
         lambda url, timeout: io.BytesIO(_archive(tmp_path)),
     )
@@ -338,20 +349,20 @@ def test_the_checkpoint_helpers_cover_the_source(clean_env, tmp_path):
 
 def _cached_source(clean_env, tmp_path):
     """Downloads the stand-in archive into lazy's cache; returns its root."""
-    clean_env.setattr(_limix_source.metadata, "distribution", _not_installed)
+    clean_env.setattr(_pinned_source.metadata, "distribution", _not_installed)
     clean_env.setattr(
-        _limix_source.urllib.request,
+        _pinned_source.urllib.request,
         "urlopen",
         lambda url, timeout: io.BytesIO(_archive(tmp_path)),
     )
-    return _limix_source.fetch()
+    return _limix_source.SOURCE.fetch()
 
 
 def test_an_archive_with_other_code_is_refused(clean_env, tmp_path):
-    clean_env.setattr(_limix_source, "LIMIX_MANIFEST", "0" * 64)
+    clean_env.setattr(_limix_source.SOURCE, "manifest", "0" * 64)
     with pytest.raises(ImportError, match="files differ"):
         _cached_source(clean_env, tmp_path)
-    assert not _limix_source.cache_dir().exists()
+    assert not _limix_source.SOURCE.cache_dir().exists()
 
 
 def test_a_changed_cached_source_is_refused_before_it_runs(clean_env, tmp_path):
@@ -360,7 +371,7 @@ def test_a_changed_cached_source_is_refused_before_it_runs(clean_env, tmp_path):
         "import sys\nsys.lazy_planted = True\nVALUE = 7\n"
     )
     with pytest.raises(ImportError, match="changed after download"):
-        _limix_source.load()
+        _limix_source.SOURCE.load()
     assert not hasattr(sys, "lazy_planted")
 
 
@@ -381,7 +392,7 @@ def test_the_cached_source_runs_from_a_private_copy(clean_env, tmp_path):
             planted, int(stat.st_mtime), stat.st_size
         )
     )
-    limix = _limix_source.load()
+    limix = _limix_source.SOURCE.load()
     assert not hasattr(sys, "lazy_planted")
     assert limix.loading.VALUE == 7
     assert limix.source.root == root

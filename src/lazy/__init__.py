@@ -150,6 +150,7 @@ from lazy.models import model_cache_enabled
 from lazy.models import optimize_weights
 from lazy.models import PerformanceWarning
 from lazy.models import set_model_cache
+from lazy.models import SourceWarning
 from lazy.models import TabFMHistogram
 from lazy.models import TabFMPerformanceWarning
 from lazy.models import TabICLQuantile
@@ -195,6 +196,7 @@ __all__ = [
     "PerformanceWarning",
     "Schema",
     "Source",
+    "SourceWarning",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

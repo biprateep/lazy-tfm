@@ -1345,7 +1345,7 @@ def test_limix_matches_upstream_limix_predictor_on_shifted_features(
     torch = pytest.importorskip("torch")
     if not limix_skip.source_present():
         pytest.skip("needs LimiX's source")
-    limix_root = _limix_source.locate(download=False).root
+    limix_root = _limix_source.SOURCE.locate(download=False).root
     config_path = (
         limix_root
         / "ldm_limix"

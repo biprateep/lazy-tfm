@@ -273,8 +273,14 @@ def _declaration_problems(
     found = []
     if not cls.display_name:
         found.append("display_name must be set")
-    if not (cls.upstream_package or overrides(cls, "_import_backend")):
-        found.append("set upstream_package or override _import_backend")
+    if not (
+        cls.upstream_package
+        or cls.pinned_source is not None
+        or overrides(cls, "_import_backend")
+    ):
+        found.append(
+            "set upstream_package or pinned_source, or override _import_backend"
+        )
     if cls.has_softmax and cls.softmax_temperature_key is None:
         found.append("has_softmax needs a softmax_temperature_key")
     if cls.native_output not in ("histogram", "quantiles"):

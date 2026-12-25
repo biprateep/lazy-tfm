@@ -365,7 +365,7 @@ def install_limix(monkeypatch, folder):
     torch = pytest.importorskip("torch")
     if not limix_skip.source_present():
         pytest.skip("needs LimiX's source")
-    source = _limix_source.load()
+    source = _limix_source.SOURCE.load()
     torch.manual_seed(0)
     network = source.loading.build_model(LIMIX_TINY).eval()
     network._reg_borders = torch.linspace(-3.0, 3.0, 12)

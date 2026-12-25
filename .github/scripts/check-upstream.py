@@ -9,7 +9,8 @@ Prints a Markdown report with three sections:
 2. Repositories of a pinned model's family created after its newest pin: a
    new checkpoint, such as a ``tabfm-1.1.0``.
 3. Each backend package's newest release or commit against the lockfile and
-   ``[tool.uv.sources]``, and LimiX's source against its pinned commit.
+   ``[tool.uv.sources]``, and each source that lazy downloads against its
+   pinned commit.
 
 It changes nothing and fails only when a lookup fails, after printing the
 sections before it. Run it with lazy installed:
@@ -28,7 +29,6 @@ import urllib.request
 import huggingface_hub
 
 import lazy
-from lazy.models import _limix_source
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 """The repository root."""
@@ -156,8 +156,9 @@ def _new_repositories(api: huggingface_hub.HfApi) -> list[str]:
 def _packages() -> list[str]:
     """The backend packages' table.
 
-    A package installed from git, and LimiX's source, are compared by the
-    head commit, which may differ from the pin without being ahead of it.
+    A package installed from git, and a source that lazy downloads, are
+    compared by the head commit, which may differ from the pin without being
+    ahead of it.
 
     Returns:
         The report's lines.
@@ -172,7 +173,10 @@ def _packages() -> list[str]:
     }
     backends = {_canonical(c.package) for c in lazy.CHECKPOINTS.values()}
     pypi = sorted((backends & locked.keys()) - git.keys())
-    git["LimiX source"] = (_limix_source.REPOSITORY, _limix_source.LIMIX_COMMIT)
+    for backend in lazy.ESTIMATORS.values():
+        source = getattr(backend, "pinned_source", None)
+        if source is not None:
+            git[f"{source.name} source"] = (source.repository, source.commit)
     lines = [
         "## Backend packages",
         "",

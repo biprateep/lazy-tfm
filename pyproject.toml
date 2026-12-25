@@ -85,7 +85,7 @@ causilo = [
 ]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
-    # lazy.models._limix_source). These are the dependencies of the two
+    # lazy.models._pinned_source). These are the dependencies of the two
     # subtrees of it the backend loads. LimiX's network also imports triton,
     # which comes with torch on Linux only; without it, lazy gives the
     # import a stand-in (_limix_source._triton).

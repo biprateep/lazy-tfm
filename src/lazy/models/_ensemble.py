@@ -71,6 +71,7 @@ from lazy.models import _ecoc
 from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
+from lazy.models import _pinned_source
 from lazy.models import _progress
 from lazy.models import _transforms
 from lazy.models import _weights
@@ -427,6 +428,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             for the documentation's table of the backends.
         upstream_package: The package :meth:`_import_backend` imports, such
             as ``"tabicl"``.
+        pinned_source: The model's code, where PyPI does not have it
+            (:mod:`lazy.models._pinned_source`). :meth:`_import_backend`
+            then loads it, :meth:`prefetch` and :meth:`setup` download it,
+            and ``provenance_`` records where it came from.
         recipes: Each version's own recipe, every upstream setting the
             backend pins for it, by name (:meth:`_pinned_recipe`).
         checkpoints: The pinned weights of a backend from another package,
@@ -482,6 +487,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
+    pinned_source: ClassVar[_pinned_source.PinnedSource | None] = None
     recipes: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
     checkpoints: ClassVar[tuple[_hub.Checkpoint, ...]] = ()
     default_version: ClassVar[str] = ""
@@ -516,24 +522,28 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
     # -- the per-backend interface -----------------------------------------
 
-    def _import_backend(self) -> types.ModuleType:
+    def _import_backend(self) -> Any:
         """Imports the model's package, naming the extra if it is missing.
 
-        The default imports ``upstream_package`` (:func:`import_extra`); a
-        backend whose package needs more than an import overrides it.
+        The default loads ``pinned_source``, or imports ``upstream_package``
+        (:func:`import_extra`); a backend whose package needs more than that
+        overrides it.
 
         Returns:
-            The imported package.
+            The imported package, or the modules that ``pinned_source``
+            loads.
 
         Raises:
             ImportError: Naming the extra when the package is not installed.
-            NotImplementedError: If the backend names no package and does
-                not override this method.
+            NotImplementedError: If the backend names neither and does not
+                override this method.
         """
+        if self.pinned_source is not None:
+            return self.pinned_source.load()
         if not self.upstream_package:
             raise NotImplementedError(
                 f"{type(self).__name__} must set upstream_package or "
-                "override _import_backend"
+                "pinned_source, or override _import_backend"
             )
         return import_extra(
             self.upstream_package,
@@ -1354,6 +1364,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self.checkpoint_ = spec.download()
         self.__dict__.pop("_relocate_checkpoint", None)
         self.provenance_ = spec.provenance(device=self.device_)
+        if self.pinned_source is not None:
+            source = self.pinned_source.load().source
+            self.provenance_ = {**self.provenance_, **source.provenance()}
 
     def _checkpoint_spec(self) -> _hub.Checkpoint:
         """The pinned checkpoint of this backend and version."""
@@ -1460,8 +1473,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         :func:`lazy.download_checkpoint` calls it before fetching the
         weights, and :func:`lazy.is_cached` with ``download=False``, so that
-        a model with more to fetch (source code that is not on PyPI, say)
-        can be warmed up before going offline. The default fetches nothing.
+        a model with more to fetch can be warmed up before going offline.
+        The default fetches ``pinned_source``, if there is one.
 
         Args:
             version: The model version whose weights are being fetched.
@@ -1472,7 +1485,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ImportError: If something the model needs is missing and
                 ``download`` is False, or cannot be fetched.
         """
-        del version, download  # Unused: nothing to fetch.
+        del version  # Unused: one source serves every version.
+        if cls.pinned_source is not None:
+            cls.pinned_source.locate(download=download)
 
     @classmethod
     def clear_upstream_caches(cls) -> None:
@@ -1492,8 +1507,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         named on its command line. It installs or fetches what PyPI cannot
         provide, prints a line saying what it did, and does nothing when the
         extra is not installed or the install is already complete, so that
-        it is safe to run again. The default has nothing to do and prints
-        nothing.
+        it is safe to run again. The default downloads ``pinned_source``; a
+        model without one has nothing to do, and prints nothing.
 
         Args:
             dry_run: Say what would be done, and change nothing.
@@ -1502,8 +1517,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             Whether the model is complete, or would be after a dry run;
             True for a model whose extra is not installed.
         """
-        del dry_run  # Unused: nothing to do.
-        return True
+        return cls.pinned_source is None or cls.pinned_source.setup(
+            dry_run=dry_run
+        )
 
     # -- fitting -----------------------------------------------------------
 

@@ -40,7 +40,8 @@ The backend also names its upstream package and pins its recipe as class
 attributes. `upstream_package` is the package that `_import_backend` imports,
 naming the pip extra when it is missing; a backend whose package needs more
 than an import overrides `_import_backend` (Kumo Tabular checks that the
-`sdm` it found is NVIDIA's, and LimiX loads its downloaded source). `recipes`
+`sdm` it found is NVIDIA's). A model whose code is not on PyPI names its
+`pinned_source` instead ([below](#code-that-is-not-on-pypi)). `recipes`
 maps each version to its recipe: every upstream setting that changes a
 prediction, read from upstream for that checkpoint, so that an upgrade of the
 package cannot change it. `_pinned_recipe(version)` returns it read-only. The
@@ -376,7 +377,7 @@ The
 classmethod `prefetch` fetches what the
 model needs beside its weights, and {func}`~lazy.models.download_checkpoint` and
 {func}`~lazy.models.is_cached` call it, so that a job on a cluster can find
-everything in the cache (LimiX downloads its source, which is not on PyPI).
+everything in the cache. The default fetches the backend's `pinned_source`.
 `clear_upstream_caches` empties the caches the upstream package keeps of its
 own, and {func}`~lazy.models.clear_model_cache` calls it (TabPFN keeps the last
 checkpoint it read in memory).
@@ -385,7 +386,24 @@ checkpoint it read in memory).
 cannot, and `lazy setup` runs it for every backend, or for those named on its
 command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
-its repository build, and LimiX downloads its source).
+its repository build). The default downloads the backend's `pinned_source`.
+
+### Code that is not on PyPI
+
+PyPI refuses a package that depends on a Git URL, so an extra cannot install a
+model whose code is only in a repository. Such a backend describes the
+repository in a `PinnedSource` (`src/lazy/models/_pinned_source.py`) and sets
+it as its `pinned_source`; `src/lazy/models/_limix_source.py` is the example to
+follow. A `PinnedSource` names the commit the backend was validated on, the
+packages the backend runs with a hash of their files, and an `importer` that
+imports them and returns the modules the backend uses.
+
+The base class then finds the code on first use: in a checkout that an
+environment variable names, in an installed copy, or in lazy's own cache, into
+which it downloads the commit's archive. It checks the hash of a downloaded
+copy before running it, warns when any other copy is at another commit, and
+records in `provenance_` where the code came from. The extra lists only the
+code's dependencies.
 
 ## Classes
 

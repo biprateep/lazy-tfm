@@ -15,15 +15,16 @@ def source_present() -> bool:
     absent. Not cached: a test that runs earlier may download the source.
 
     Returns:
-        True when :func:`lazy.models._limix_source.locate` finds it and
-        every package in ``_limix_source._DEPENDENCIES`` is installed.
+        True when ``_limix_source.SOURCE.locate`` finds it and every
+        package in ``_limix_source.SOURCE.dependencies`` is installed.
     """
     if any(
-        util.find_spec(name) is None for name in _limix_source._DEPENDENCIES
+        util.find_spec(name) is None
+        for name in _limix_source.SOURCE.dependencies
     ):
         return False
     try:
-        _limix_source.locate(download=False)
+        _limix_source.SOURCE.locate(download=False)
     except ImportError:
         return False
     return True

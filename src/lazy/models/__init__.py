@@ -37,6 +37,7 @@ from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
 from lazy.models._members import ContextRecord
+from lazy.models._pinned_source import SourceWarning
 from lazy.models._pool_weights import optimize_weights
 from lazy.models._pool_weights import WeightOptimizationResult
 from lazy.models._quantile_head import GridCoverageWarning
@@ -83,6 +84,7 @@ __all__ = [
     "ModelCapabilities",
     "PerformanceWarning",
     "QuantileHead",
+    "SourceWarning",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

@@ -15,6 +15,7 @@ from lazy import _cli
 from lazy.models import _hub
 from lazy.models import _icl_stream
 from lazy.models import _limix_source
+from lazy.models import _pinned_source
 from lazy.models import kumo
 from lazy.models import tabfm
 
@@ -42,11 +43,14 @@ def backends(monkeypatch, tmp_path):
         if not download:
             raise ImportError("not cached")
         fetched.append(True)
-        return _limix_source.Source(
-            tmp_path, _limix_source.LIMIX_COMMIT, _limix_source.CACHE_ORIGIN
+        return _pinned_source.Source(
+            "LimiX",
+            tmp_path,
+            _limix_source.SOURCE.commit,
+            _pinned_source.CACHE_ORIGIN,
         )
 
-    monkeypatch.setattr(_limix_source, "locate", locate)
+    monkeypatch.setattr(_limix_source.SOURCE, "locate", locate)
     monkeypatch.setitem(sys.modules, "sdm", None)  # no Kumo package
     return monkeypatch, runs, fetched
 
@@ -80,10 +84,10 @@ def test_complete_backends_are_left_alone(backends, capsys):
     monkeypatch, runs, fetched = backends
     monkeypatch.setattr(_icl_stream, "streaming_available", lambda: True)
     monkeypatch.setattr(
-        _limix_source,
+        _limix_source.SOURCE,
         "locate",
-        lambda download=True: _limix_source.Source(
-            pathlib.Path("/src"), None, "$LAZY_LIMIX_SRC"
+        lambda download=True: _pinned_source.Source(
+            "LimiX", pathlib.Path("/src"), None, "$LAZY_LIMIX_SRC"
         ),
     )
     assert _cli.main(["setup"]) == 0

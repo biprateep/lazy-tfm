@@ -60,7 +60,9 @@ def load(monkeypatch, tmp_path):
         load_from_checkpoint=lambda state: (_Network(), None)
     )
     monkeypatch.setattr(
-        _limix_source, "load", lambda: types.SimpleNamespace(loading=loading)
+        _limix_source.SOURCE,
+        "load",
+        lambda: types.SimpleNamespace(loading=loading),
     )
     checkpoint = tmp_path / "LimiX-2.ckpt"
     torch.save({}, checkpoint)

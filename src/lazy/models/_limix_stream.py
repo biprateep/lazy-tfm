@@ -125,7 +125,7 @@ def load_network(checkpoint: pathlib.Path, device: str) -> Any:
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-    loading = _limix_source.load().loading
+    loading = _limix_source.SOURCE.load().loading
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     with _silenced():  # upstream prints
         network, _ = loading.load_from_checkpoint(state)

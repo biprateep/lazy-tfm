@@ -2,7 +2,6 @@
 # Copyright (c) 2025 Biprateep Dey
 """LimiXBarDistribution: what the uniform conformance suite does not cover."""
 
-import builtins
 import functools
 import os
 import pathlib
@@ -70,11 +69,19 @@ def _missing_source():
 
 
 def test_fitting_without_the_source_says_how_to_install_it(monkeypatch, data):
-    monkeypatch.setattr(_limix_source, "locate", _missing_source)
-    monkeypatch.setattr(_limix_source, "_loaded", {})
+    monkeypatch.setattr(_limix_source.SOURCE, "locate", _missing_source)
+    monkeypatch.setattr(_limix_source.SOURCE, "_loaded", None)
     X, z, _ = data
     with pytest.raises(ImportError, match=r"lazy-tfm\[limix\]"):
         _model().fit(X, z)
+
+
+def test_the_provenance_says_which_source_ran(monkeypatch, data):
+    X, z, _ = data
+    model = fakes.Backend("limix", monkeypatch)().fit(X, z)
+    source = _limix_source.SOURCE.load().source
+    assert source.provenance().items() <= model.provenance_.items()
+    assert model.provenance_["source_commit"] == "0" * 40
 
 
 @pytest.mark.parametrize("unpickled", [False, True])
@@ -342,7 +349,7 @@ def test_a_large_unbagged_context_warns(monkeypatch, data):
 
 
 def test_an_unfitted_model_pickles_without_the_source(monkeypatch):
-    monkeypatch.setattr(_limix_source, "load", _missing_source)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", _missing_source)
     restored = pickle.loads(pickle.dumps(_model(n_estimators=3)))
     assert restored.get_params()["n_estimators"] == 3
 
@@ -575,14 +582,6 @@ def test_overlapping_silenced_calls_give_stdout_back():
     assert sys.stdout is stdout
 
 
-def test_fitting_without_torch_says_how_to_install_limix(monkeypatch, data):
-    monkeypatch.setitem(sys.modules, "torch", None)  # as if not installed
-    X, z, _ = data
-    with pytest.raises(ImportError, match=r"lazy-tfm\[limix\]") as caught:
-        _model().fit(X, z)
-    assert "'torch'" in str(caught.value)
-
-
 def test_a_spread_float64_cannot_resolve_is_refused():
     borders = np.linspace(-3.0, 3.0, 5001)
     np.testing.assert_allclose(
@@ -597,21 +596,6 @@ def test_fitting_a_target_with_a_tiny_spread_says_to_centre_it(data):
     X, z, _ = data
     with pytest.raises(ValueError, match="Centre or rescale"):
         _model().fit(X, 1e10 + 1e-5 * z)
-
-
-def test_a_broken_torch_install_is_not_reworded(monkeypatch, data):
-    real_import = builtins.__import__
-
-    def failing_import(name, *args, **kwargs):
-        if name == "torch":
-            raise ImportError("libtorch_cuda.so: cannot open", name="_C")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", failing_import)
-    X, z, _ = data
-    with pytest.raises(ImportError, match="libtorch_cuda") as caught:
-        _model().fit(X, z)
-    assert "lazy-tfm" not in str(caught.value)
 
 
 # -- the differentiable forward pass -----------------------------------------
@@ -681,10 +665,13 @@ def _with_upstreams_pipelines(monkeypatch):
     Returns:
         The backend's class, whose network is the fake's.
     """
-    pipeline, load = limix._limix_preprocess.MemberPipeline, _limix_source.load
+    pipeline, load = (
+        limix._limix_preprocess.MemberPipeline,
+        _limix_source.SOURCE.load,
+    )
     model = fakes.install("limix", monkeypatch)
     monkeypatch.setattr(limix._limix_preprocess, "MemberPipeline", pipeline)
-    monkeypatch.setattr(_limix_source, "load", load)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", load)
     return model
 
 
@@ -1096,7 +1083,7 @@ def test_member_pipeline_forward_preserves_fit_input_dtype(
     class _Loaded:
         preprocess = _Preprocess()
 
-    monkeypatch.setattr(_limix_source, "load", _Loaded)
+    monkeypatch.setattr(_limix_source.SOURCE, "load", _Loaded)
     pipe = _limix_preprocess.MemberPipeline(
         "auto_quantile", (1, 2, 3), shuffle=False
     )

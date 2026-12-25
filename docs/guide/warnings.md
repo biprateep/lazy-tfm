@@ -20,7 +20,8 @@ Every class below can be imported from `lazy`.
 | {class}`GridCoverageWarning <lazy.models.GridCoverageWarning>` | `LazyWarning` | On the native grid of an unbagged TabICL, Kumo Tabular or Causilo model, rows put more than 1% of their probability outside the grid, and their densities are renormalized. A wider `y_grid` avoids it (see {doc}`limits`). |
 | {class}`~lazy.models.ensemble.EnsembleSizeWarning` | `LazyWarning` | At `fit`, a pool of two or more members gets fewer than 3,000 context rows (see {doc}`ensembles`). |
 | {class}`LicenseWarning <lazy.models.LicenseWarning>` | `LazyWarning` | Before lazy first downloads the weights of a model or of an encoder's network. It names their license, which using them accepts, and the model's page, which lists the works to cite as well as lazy. |
-| {class}`LimiXSourceWarning <lazy.models.LimiXSourceWarning>` | `LazyWarning` | LimiX's source is not at the commit that lazy was validated on, or `LAZY_LIMIX_SRC` names another source than the one the process loaded. |
+| {class}`SourceWarning <lazy.models.SourceWarning>` | `LazyWarning` | The source code of a model that is not on PyPI is not at the commit that lazy was validated on, or an environment variable names another source than the one the process loaded. |
+| {class}`LimiXSourceWarning <lazy.models.LimiXSourceWarning>` | `SourceWarning` | The same for LimiX's source, which `LAZY_LIMIX_SRC` names. |
 | {class}`~lazy.ImportNameWarning` | `LazyWarning` | At `import lazy`, the unrelated PyPI package `lazy` is installed in the same environment, and the two overwrite each other's files. |
 
 lazy also issues warnings of other classes:

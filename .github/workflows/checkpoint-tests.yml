@@ -174,7 +174,7 @@ jobs:
             # Download LimiX's source before collection so tests needing it do
             # not skip when test_conformance_backends.py runs in another part.
             uv run --no-sync python -c \
-              "from lazy.models import _limix_source; _limix_source.locate(download=True)"
+              "from lazy.models import _limix_source; _limix_source.SOURCE.locate()"
             uv run --no-sync python -m pytest -m checkpoint -rs "${ignores[@]}"
             # Catch any backend added to the registry without a matrix part yet.
             set +e

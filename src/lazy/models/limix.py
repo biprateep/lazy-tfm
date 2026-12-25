@@ -48,10 +48,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
-from importlib import util
 import math
 import pathlib
-import types
 from typing import Any
 
 import numpy as np
@@ -214,6 +212,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     display_name = "LimiX"
     method_note = "Bucket masses of LimiX-2's 5,000-bucket head."
     extra = "limix"
+    pinned_source = _limix_source.SOURCE
     native_output = "histogram"
     # The network reads NaN itself, with a mask, as predict gives it.
     differentiable_missing = True
@@ -294,76 +293,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
     # -- the per-backend interface -------------------------------------------
 
-    def _import_backend(self) -> types.ModuleType:
-        try:
-            import torch  # noqa: PLC0415, F401 - an optional, heavy extra.
-        except ImportError as error:
-            if (error.name or "").partition(".")[0] != "torch":
-                raise  # torch is there but broken: its own error says how.
-            raise _limix_source.missing_dependency("torch") from error
-        return _limix_source.load().loading
-
-    @classmethod
-    def prefetch(cls, version: str, *, download: bool = True) -> None:
-        """Fetches LimiX's source, which is not on PyPI, beside the weights.
-
-        Args:
-            version: The model version; every version runs the same source.
-            download: Whether to download the source when nothing else has
-                it (:func:`lazy.models._limix_source.locate`).
-
-        Raises:
-            ImportError: If no source is found or can be downloaded.
-        """
-        del version  # Unused: one source serves every version.
-        _limix_source.locate(download=download)
-
-    @classmethod
-    def setup(cls, *, dry_run: bool) -> bool:
-        """Downloads LimiX's source into the cache, if nothing else has it.
-
-        The source is not on PyPI, so this downloads it
-        (:func:`lazy.models._limix_source.fetch`), which a model otherwise
-        does on first use; running it ahead warms the cache before going
-        offline.
-
-        Args:
-            dry_run: Say what would be downloaded, and download nothing.
-
-        Returns:
-            Whether the source is there, or would be after a dry run.
-        """
-        if any(
-            util.find_spec(name) is None for name in ("einops", "kditransform")
-        ):
-            print(
-                "LimiX-2: not installed, skipped ('lazy-tfm[limix]' adds it)."
-            )
-            return True
-        try:
-            source = _limix_source.locate(download=False)
-        except ImportError:
-            print(
-                f"LimiX-2: downloading its source from {_limix_source.ARCHIVE}"
-            )
-            if dry_run:
-                return True
-            try:
-                source = _limix_source.locate()
-            except ImportError as error:
-                print(f"LimiX-2: {error}")
-                return False
-        print(f"LimiX-2: source at {source.root} ({source.origin}).")
-        return True
-
     def _load_checkpoint(self) -> None:
         super()._load_checkpoint()
-        source = _limix_source.load().source
         self.provenance_ = {
             **self.provenance_,
-            "source_commit": source.commit,
-            "package": source.package,
-            "source_origin": source.origin,
             "attribution": "Built with StableAI LimiX",
         }
         network = self._network()
@@ -941,7 +874,7 @@ def _unpickle(
         An uninitialized instance of ``cls``; pickle sets its state.
     """
     if fitted:
-        _limix_source.load()
+        _limix_source.SOURCE.load()
     return cls.__new__(cls)
 
 
