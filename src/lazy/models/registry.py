@@ -33,6 +33,7 @@ from lazy.models import _conformance
 from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import causilo
+from lazy.models import exaone
 from lazy.models import kumo
 from lazy.models import limix
 from lazy.models import tabfm
@@ -138,6 +139,7 @@ def _register(
 
 for _cls in (
     causilo.CausiloQuantile,
+    exaone.EXAONEQuantile,
     kumo.KumoQuantile,
     limix.LimiXBarDistribution,
     tabfm.TabFMHistogram,
@@ -178,7 +180,7 @@ def list_estimators() -> list[str]:
 
     Examples:
         >>> list_estimators()
-        ['causilo', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
+        ['causilo', 'exaone', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
     """
     return sorted(ESTIMATORS)
 

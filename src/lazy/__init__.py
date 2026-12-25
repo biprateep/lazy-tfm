@@ -21,14 +21,14 @@ hence lazy::
     model.score(X_test, y_test)                        # minus the native CRPS
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
-grid of the target rather than class probabilities. Six backends ship --
+grid of the target rather than class probabilities. Seven backends ship --
 ``tabpfn``, ``limix`` and ``tabfm`` predict a histogram natively, the last
-from a hierarchy of in-context classifiers, and ``tabicl``, ``kumo`` and
-``causilo`` quantiles -- behind one set of parameters, and all of them write
-onto whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
-refitting. The package grew out of photometric redshifts, and its benchmark
-tools (the DC1 catalog, the HSC selection function, the Data Challenge
-metrics) are photo-z's.
+from a hierarchy of in-context classifiers, and ``tabicl``, ``kumo``,
+``causilo`` and ``exaone`` quantiles -- behind one set of parameters, and all
+of them write onto whatever :class:`~lazy.grid.Grid` you pass, at prediction
+time, without refitting. The package grew out of photometric redshifts, and
+its benchmark tools (the DC1 catalog, the HSC selection function, the Data
+Challenge metrics) are photo-z's.
 
 The package is laid out as follows.
 
@@ -133,6 +133,7 @@ from lazy.models import DEFAULT_VERSIONS
 from lazy.models import download_checkpoint
 from lazy.models import EnsembleSizeWarning
 from lazy.models import ESTIMATORS
+from lazy.models import EXAONEQuantile
 from lazy.models import get_checkpoint
 from lazy.models import get_estimator
 from lazy.models import GridCoverageWarning
@@ -179,6 +180,7 @@ __all__ = [
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
     "ESTIMATORS",
+    "EXAONEQuantile",
     "EnsembleSizeWarning",
     "Grid",
     "GridCoverageWarning",

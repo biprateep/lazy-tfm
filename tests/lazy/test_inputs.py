@@ -522,7 +522,8 @@ def test_an_all_missing_categorical_column_is_accepted_and_warns_on_values():
 
 
 @pytest.mark.parametrize(
-    "backend", ["tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo"]
+    "backend",
+    ["tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo", "exaone"],
 )
 def test_all_missing_categorical_accepted_by_every_backend_fake(
     backend, monkeypatch
@@ -673,6 +674,8 @@ def test_lazy_ensemble_accepts_all_missing_categorical_and_empty_bag(
         ("kumo", "v1-small", True),
         ("causilo", "v1.0", True),
         ("causilo", "v1.5", True),
+        ("exaone", "v1.5", True),
+        ("exaone", "v1.5-fast", True),
     ],
 )
 def test_real_backends_accept_all_missing_categorical(
@@ -761,6 +764,7 @@ def test_real_backends_accept_all_missing_categorical(
         ("kumo", "v1-small"),
         ("causilo", "v1.0"),
         ("causilo", "v1.5"),
+        ("exaone", "v1.5"),
     ],
 )
 def test_real_backends_bag_with_no_categorical_values(backend, version):

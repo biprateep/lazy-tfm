@@ -26,6 +26,7 @@ OTHER_PACKAGES = frozenset(
         "lazy-tfm",
         "matplotlib",
         "nvtx",
+        "psutil",
         "pyarrow",
         "qp-prob",
         "safetensors",

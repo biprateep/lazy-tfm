@@ -12,6 +12,7 @@ __all__ = [
     "dedicated_memory_left",
     "free_memory",
     "has_dedicated_memory",
+    "has_flash_attention",
     "indexed",
     "is_auto",
     "memory_allowance",
@@ -257,6 +258,30 @@ def has_dedicated_memory(device: object) -> bool:
     index = torch.cuda.current_device() if gpu.index is None else gpu.index
     properties = torch.cuda.get_device_properties(index)
     return not getattr(properties, "is_integrated", True)
+
+
+def has_flash_attention(device: object) -> bool:
+    """Whether a CUDA GPU can run PyTorch's FlashAttention kernels.
+
+    PyTorch has them for NVIDIA GPUs since the Ampere generation, and for
+    float16 and bfloat16 alone.
+
+    Args:
+        device: A CUDA device, or its string form, such as ``"cuda:0"``.
+
+    Returns:
+        Whether they would run there, in float16.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    # One head and one row, of eight channels.
+    q = torch.empty(1, 1, 1, 8, dtype=torch.float16, device=str(device))
+    cuda = torch.backends.cuda
+    return bool(
+        cuda.can_use_flash_attention(
+            cuda.SDPAParams(q, q, q, None, 0.0, False, False)
+        )
+    )
 
 
 @dataclasses.dataclass(frozen=True)

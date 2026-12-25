@@ -313,9 +313,8 @@ def test_single_combined_warning_across_columns_and_all_public_methods():
         assert "'const'" not in msg
 
 
-def test_all_six_registered_backends_via_fakes(monkeypatch):
-    names = ("tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo")
-    for name in names:
+def test_every_registered_backend_warns_once_via_fakes(monkeypatch):
+    for name in sorted(registry.ESTIMATORS):
         monkeypatch.setitem(registry.ESTIMATORS, name, _FakeEstimator)
         model = lazy.LazyModel(name)
         X_tr = pd.DataFrame(
@@ -828,11 +827,9 @@ def test_ordered_end_calibrated_classifier_keeps_codes_under_suppression():
     )
 
 
-@pytest.mark.parametrize(
-    "name", ["tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo"]
-)
+@pytest.mark.parametrize("name", sorted(registry.ESTIMATORS))
 @pytest.mark.parametrize("task", ["regression", "classification"])
-def test_all_six_registered_backends_ordered_end_codes_via_fakes(
+def test_every_registered_backends_ordered_end_codes_via_fakes(
     monkeypatch, name, task
 ):
     monkeypatch.setitem(registry.ESTIMATORS, name, _FeatureSensitiveFake)

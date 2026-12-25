@@ -50,6 +50,7 @@ from lazy.models._weights import set_model_cache
 from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
+from lazy.models.exaone import EXAONEQuantile
 from lazy.models.kumo import KumoQuantile
 from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
@@ -72,6 +73,7 @@ __all__ = [
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
     "ESTIMATORS",
+    "EXAONEQuantile",
     "EnsembleSizeWarning",
     "GridCoverageWarning",
     "KumoQuantile",

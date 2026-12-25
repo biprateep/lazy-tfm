@@ -697,6 +697,11 @@ def _limix_caches(model):
     return caches
 
 
+def _exaone_caches(model):
+    states = [handle.fitted for handle in model.handles_]
+    return [state if state and state.cached else None for state in states]
+
+
 def _tabicl_caches(model):
     caches = []
     for handle in model.handles_:
@@ -706,6 +711,7 @@ def _tabicl_caches(model):
 
 _CACHES = {
     "causilo": lambda model: [handle.regressor for handle in model.handles_],
+    "exaone": _exaone_caches,
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
     "tabicl": _tabicl_caches,
