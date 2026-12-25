@@ -300,7 +300,7 @@ def test_a_model_whose_caches_do_not_fit_records_the_cache_as_off(
     monkeypatch.setattr(_limix_stream, "cache_bytes", lambda *args: 1)
     # The warning also names the trade that would let more caches fit.
     with pytest.warns(
-        lazy.PerformanceWarning, match="2 of its 2 members.*smaller bag_size"
+        lazy.PerformanceWarning, match="without the key/value.*smaller bag_size"
     ):
         model = _model().fit(X, z)
     assert model.kv_cache_ is False
@@ -311,9 +311,7 @@ def test_a_model_whose_caches_do_not_fit_records_the_cache_as_off(
 def test_a_cache_that_does_not_fit_falls_back(monkeypatch, data):
     X, z, X_test = data
     monkeypatch.setattr(limix, "_free_device_memory", lambda network: 1)
-    with pytest.warns(
-        lazy.PerformanceWarning, match="2 of its 2 members without"
-    ):
+    with pytest.warns(lazy.PerformanceWarning, match="without the key/value"):
         fallback = _model().fit(X, z)
     assert fallback.kv_cache_ is False
     for handle in fallback.handles_:
@@ -458,7 +456,7 @@ def test_the_members_are_cached_together_or_not_at_all(
         if issubclass(w.category, lazy.PerformanceWarning)
     ]
     assert len(warned) == (0 if cached else 1)
-    assert all("8 of its 8 members without" in m for m in warned)
+    assert all("without the key/value" in m for m in warned)
 
 
 @pytest.mark.checkpoint
@@ -468,7 +466,7 @@ def test_an_uncached_model_predicts_as_one_without_the_cache(monkeypatch, data):
     with pytest.warns(lazy.PerformanceWarning) as record:
         model = _model(n_estimators=8).fit(X, z)
     assert len(record) == 1
-    assert "8 of its 8 members without" in str(record[0].message)
+    assert "without the key/value" in str(record[0].message)
     assert record[0].filename == __file__
     assert model.kv_cache_ is False
     np.testing.assert_array_equal(
@@ -486,7 +484,7 @@ def test_an_unpickled_model_rebuilds_its_caches_only_if_all_fit(
     before = model.predict_proba(X_test)
     restored = pickle.loads(pickle.dumps(model))
     held, calls = _simulated_gpu(monkeypatch, 5, 1)  # room for 3 of 4
-    with pytest.warns(lazy.PerformanceWarning, match="4 of its 4 members"):
+    with pytest.warns(lazy.PerformanceWarning, match="without the key/value"):
         after = restored.predict_proba(X_test)
     assert calls == [0]
     assert held[0] == 0

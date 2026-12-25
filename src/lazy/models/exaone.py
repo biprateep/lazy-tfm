@@ -138,7 +138,9 @@ class EXAONEQuantile(
             column shuffles and sign flips, so a fit draws them the same on
             every device.
         chunk_size: Query rows per call of upstream, which chunks them again
-            by the GPU's memory.
+            by the GPU's memory. Each call runs the context again where the
+            key/value caches are off, so a larger ``chunk_size`` is then
+            faster.
         softmax_temperature: Only ``"auto"``: the quantile head has no
             softmax, so any other value raises ValueError. Recorded in
             ``provenance_`` as None.

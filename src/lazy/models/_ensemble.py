@@ -2162,16 +2162,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         Args:
             reason: Why there are no caches, as a clause.
         """
-        n_members = sum(group.n_members for group in self.member_groups_)
         self.kv_cache_ = False
         self.provenance_ = {**self.provenance_, "kv_cache": False}
         _warnings.warn(
-            f"{self.display_name} is predicting {n_members} of its "
-            f"{n_members} members without the key/value cache ({reason}), so "
-            "every chunk of queries re-runs their context. The answers are "
-            "the same; pass kv_cache=False to silence this. A smaller "
-            "bag_size or fewer n_estimators needs less memory and runs "
-            "faster, but changes the answers.",
+            f"{self.display_name} is predicting without the key/value cache "
+            f"({reason}), so every chunk of queries re-runs the context. The "
+            "answers are the same; pass kv_cache=False to silence this. A "
+            "larger chunk_size re-runs the context less often, where the "
+            "device has room for it. A smaller bag_size or fewer "
+            "n_estimators needs less memory and runs faster, but changes the "
+            "answers.",
             PerformanceWarning,
         )
 

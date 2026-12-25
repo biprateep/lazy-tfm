@@ -245,7 +245,7 @@ def test_caches_that_do_not_fit_are_left_out_for_every_member(
     assert all(handle.fitted.cached for handle in cached.handles_)
     _no_memory(monkeypatch, cached)
     # Each of the three takes 40 of the 80 bytes that upstream's rule allows.
-    with pytest.warns(lazy.PerformanceWarning, match="3 of its 3 members"):
+    with pytest.warns(lazy.PerformanceWarning, match="without the key/value"):
         model = backend(n_estimators=3, bag_size=40).fit(X, y)
     assert model.kv_cache_ is False
     assert model.provenance_["kv_cache"] is False
