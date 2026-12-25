@@ -79,7 +79,9 @@ MODELS = (
     "causilo:v1.5",
     "exaone:v1.5",
 )
-"""Each backend at its default version."""
+"""Each backend at its default version, but TabPOINT: its weights are gated,
+and a model that cannot load stops the run. Name it in ``--models`` to score
+it."""
 
 
 def _split(
