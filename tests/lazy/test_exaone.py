@@ -255,6 +255,20 @@ def test_caches_that_do_not_fit_are_left_out_for_every_member(
     )
 
 
+def test_memory_that_pytorch_holds_unused_makes_room_for_the_caches(
+    monkeypatch, backend, data
+):
+    X, y, _ = data
+    free = [100]
+    engine = type(backend().fit(X, y)._network())
+    monkeypatch.setattr(engine, "free_bytes", lambda engine: free[-1])
+    monkeypatch.setattr(
+        _device, "release_host_memory", lambda device: free.append(1_000)
+    )
+    model = backend(n_estimators=3, bag_size=40).fit(X, y)
+    assert model.kv_cache_ is True
+
+
 def test_an_unpickled_model_caches_only_if_its_caches_fit_there(
     monkeypatch, backend, data
 ):

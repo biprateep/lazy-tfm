@@ -415,6 +415,10 @@ class EXAONEQuantile(
         needed = sum(map(engine.cache_bytes, fitted))
         free = engine.free_bytes()
         if needed > _CACHE_MEMORY_FRACTION * free:
+            # PyTorch still holds the page-locked memory of caches now gone.
+            _device.release_host_memory(self.device_)
+            free = engine.free_bytes()
+        if needed > _CACHE_MEMORY_FRACTION * free:
             self._go_uncached(
                 f"the caches need {needed / 1e9:.1f} GB and the process had "
                 f"{free / 1e9:.1f} GB of host memory available"
