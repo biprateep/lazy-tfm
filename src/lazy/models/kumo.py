@@ -414,7 +414,8 @@ class KumoQuantile(
         )
 
     def _after_fit(self) -> None:
-        self.n_quantiles_ = _N_QUANTILES
+        if not self._classifies():
+            self.n_quantiles_ = _N_QUANTILES
 
     def _make_group(
         self,

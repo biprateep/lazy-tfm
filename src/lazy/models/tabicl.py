@@ -416,24 +416,16 @@ class TabICLQuantile(
         self.class_extension = class_extension
 
     def _after_fit(self) -> None:
-        self._expose_regressor()
-        # Every regressor runs on the one shared network, whose head fixes
-        # how many quantiles a row gets.
-        network = self.handles_[0].regressors[0].model_
-        self.n_quantiles_ = int(network.num_quantiles)
-
-    def _expose_regressor(self) -> None:
-        """Sets ``regressor_`` to upstream's estimator, when one serves all.
-
-        The base class keeps the one group's handle there.
-        """
+        # The base class keeps the one group's handle as regressor_; here it
+        # is upstream's estimator, when one serves all.
         handle = self.__dict__.pop("regressor_", None)
         if handle is not None and len(handle.regressors) == 1:
             self.regressor_ = handle.regressors[0]
-
-    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        super()._fit_classes(X, y)
-        self._expose_regressor()
+        if not self._classifies():
+            # Every regressor runs on the one shared network, whose head
+            # fixes how many quantiles a row gets.
+            network = self.handles_[0].regressors[0].model_
+            self.n_quantiles_ = int(network.num_quantiles)
 
     def _has_softmax(self) -> bool:
         return self._classifies()

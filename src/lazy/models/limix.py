@@ -302,12 +302,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             )
             self.n_buckets_ = int(self.borders_.size - 1)
 
-    @_ensemble.own_precision()
-    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        super()._fit_classes(X, y)
-        if self.n_classes_ > 1:
-            self._after_fit()
-
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
         for group, handle in self._iter_group_handles():

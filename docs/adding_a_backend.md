@@ -82,9 +82,10 @@ the codes as numbers. Every backend declares one or the other.
 What a backend must do around the whole fit goes in
 `_before_fit`, which runs once the package is imported and before any
 parameter is validated (TabFM clips the context targets to its bins' support
-there), and `_after_fit`, which runs once the fit has succeeded and
-`provenance_` is checked (LimiX records each member's pipeline there), rather
-than in an override of `_fit`. Backend-specific parameter validation goes in
+there), and `_after_fit`, which runs once a fit of either task has succeeded
+and `provenance_` is set (LimiX records each member's pipeline there), rather
+than in an override of `_fit` or `_fit_classes`. Backend-specific parameter
+validation goes in
 `_check_backend_params`, which runs after uniform parameter validation and
 before the checkpoint loads for either task (and may record resolved parameters
 as fitted attributes); regression-only resolution runs right after it in

@@ -1035,7 +1035,7 @@ class _Hooked(standins.HistogramStandIn):
         self.calls_ = [("before", hasattr(self, "random_state_"), len(y))]
 
     def _check_backend_params(self):
-        self.calls_.append(("check",))
+        self.calls_ = [*getattr(self, "calls_", []), ("check",)]
 
     def _after_fit(self):
         self.calls_.append(("after", "groups" in self.provenance_))
@@ -1065,6 +1065,12 @@ def test_the_fit_hooks_bracket_the_fit(data):
         ("check",),
         ("after", True),
     ]
+
+
+def test_a_fit_to_classes_ends_in_the_after_fit_hook(data):
+    X, z, _ = data
+    model = _Hooked().fit(X, np.where(z > np.median(z), "high", "low"))
+    assert model.calls_ == [("check",), ("after", True)]
 
 
 def test_a_memoized_network_is_kept_until_its_key_changes(monkeypatch, data):

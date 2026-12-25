@@ -287,12 +287,6 @@ class EXAONEQuantile(
             self.mixed_precision_ = False
         return fell_back
 
-    @_ensemble.own_precision()
-    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        super()._fit_classes(X, y)
-        if self.n_classes_ > 1:
-            self._after_fit()
-
     def _after_fit(self) -> None:
         if not self._classifies():
             self.n_quantiles_ = _N_QUANTILES

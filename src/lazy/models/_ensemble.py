@@ -567,10 +567,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         del X, y  # Unused: nothing to prepare.
 
     def _after_fit(self) -> None:
-        """Finishes a fit that succeeded, once ``provenance_`` is checked.
+        """Finishes a fit of either task, once ``provenance_`` is set.
 
-        It may record more fitted attributes and provenance keys, but under
-        the same rules as :meth:`_fit_group`. The default does nothing.
+        A fit to a constant target or to one class, which runs no model, does
+        not call it. It may record more fitted attributes and provenance
+        keys, but under the same rules as :meth:`_fit_group`. The default does
+        nothing.
         """
         return
 
@@ -1664,6 +1666,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             "class_extension": self.class_extension,
             **ecoc_info,
         }
+        self._after_fit()
 
     def _start_fit(self) -> bool:
         """Validates the parameters, then resolves the seed and the device.
