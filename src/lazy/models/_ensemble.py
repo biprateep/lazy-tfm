@@ -2872,9 +2872,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 self.regressor_ = self.handles_[0]
         if "checkpoint_" in state:
             self._relocate_checkpoint = True
-        if "device_" not in state or self.device_ == self.device == "cpu":
+        if "device_" not in state:
             return
-        if _device.is_auto(self.device):
+        automatic = _device.is_auto(self.device)
+        if self.device_ == "cpu" and not automatic:
+            return
+        if automatic:
             self._resolve_device()
         else:
             problem = self._device_problem(self.device_)

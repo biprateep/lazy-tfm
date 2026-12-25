@@ -255,6 +255,21 @@ def test_unpickling_onto_a_named_device_the_model_cannot_use_is_an_error(
         pickle.loads(saved)
 
 
+class _OnlyCUDA(standins.HistogramStandIn):
+    def _device_problem(self, device):
+        return None if device.startswith("cuda") else "it needs CUDA"
+
+
+@pytest.mark.parametrize("device", ["cpu", "CPU"])
+def test_a_model_on_a_named_cpu_unpickles_without_a_check_of_the_device(
+    data, device
+):
+    """As it fits: no backend is asked whether it can run on a CPU."""
+    X, z, _ = data
+    model = _OnlyCUDA(device=device).fit(X, z)
+    assert pickle.loads(pickle.dumps(model)).device_ == "cpu"
+
+
 class _HalfPrecisionBrokenLater(standins.HistogramStandIn):
     broken = False
 
