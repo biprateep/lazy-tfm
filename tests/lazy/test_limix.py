@@ -451,7 +451,7 @@ def test_the_members_are_cached_together_or_not_at_all(
     assert model.kv_cache_ is cached
     uses = []
     for handle in model.handles_:
-        uses.extend(entry["use_cache"] for entry in handle["members"])
+        uses.extend(entry["cache"] is not None for entry in handle["members"])
     assert uses == [cached] * 8
     warned = [
         str(w.message)
@@ -526,7 +526,7 @@ def test_a_failed_cache_rebuild_measures_memory_without_its_caches(
         restored.predict_proba(X_test)
     # Without the first run's two caches, the budget holds all four.
     np.testing.assert_array_equal(restored.predict_proba(X_test), expected)
-    assert all(entry["use_cache"] for entry in members)
+    assert all(entry["cache"] is not None for entry in members)
     assert restored.kv_cache_ is True
 
 

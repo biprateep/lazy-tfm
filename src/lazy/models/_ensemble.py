@@ -268,9 +268,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     any object, kept in ``handles_`` (and in ``regressor_`` when there is one
     group) and passed back unchanged to :meth:`_predict_group` for every chunk
     of queries. Besides returning it, a fit may set fitted attributes of its
-    own, lower ``kv_cache_`` to the mode that actually ran and add keys to
-    ``provenance_``, but it may not change the planned members, their rows or
-    their seeds. :meth:`_check_backend_params` and
+    own, lower ``kv_cache_`` to the mode that actually ran
+    (:meth:`_go_uncached` turns the caches off) and add keys to
+    ``provenance_``, but it may not change the planned members, their rows
+    or their seeds. :meth:`_check_backend_params` and
     :meth:`_check_regression_params` may likewise record the backend's own
     resolved parameters.
 
@@ -2122,6 +2123,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"pass bag_size={limit} with n_estimators >= {needed} so the "
             "members together cover it.",
             ContextSizeWarning,
+        )
+
+    def _go_uncached(self, reason: str) -> None:
+        """Turns the key/value caches of a fitted model off, with a warning.
+
+        For a backend that finds, once its members are fitted, that it
+        cannot hold their caches. ``kv_cache_`` and ``provenance_`` then say
+        False, and the answers stay the same.
+
+        Args:
+            reason: Why there are no caches, as a clause.
+        """
+        n_members = sum(group.n_members for group in self.member_groups_)
+        self.kv_cache_ = False
+        self.provenance_ = {**self.provenance_, "kv_cache": False}
+        _warnings.warn(
+            f"{self.display_name} is predicting {n_members} of its "
+            f"{n_members} members without the key/value cache ({reason}), so "
+            "every chunk of queries re-runs their context. The answers are "
+            "the same; pass kv_cache=False to silence this. A smaller "
+            "bag_size or fewer n_estimators needs less memory and runs "
+            "faster, but changes the answers.",
+            PerformanceWarning,
         )
 
     def _recipe(self) -> dict[str, Any]:

@@ -54,12 +54,10 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
 from scipy import special
 from sklearn import preprocessing
 
 from lazy import _typing
-from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _bucket_head
@@ -241,9 +239,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     # outlier_remove_std and never reads it, and the checkpoint's encoder has
     # remove_outliers off.
 
-    # Why the members run without their key/value caches.
-    _uncached_reason: str | None
-
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
@@ -307,13 +302,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             )
             self.n_buckets_ = int(self.borders_.size - 1)
 
-    def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
-        del X, y  # Unused: only the reason for no caches is reset.
-        self._uncached_reason = None
-
     @_ensemble.own_precision()
     def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
-        self._uncached_reason = None
         super()._fit_classes(X, y)
         if self.n_classes_ > 1:
             self._after_fit()
@@ -333,7 +323,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.provenance_ = {**self.provenance_, **pipelines}
         if self.kv_cache_:
             self._cache_members()
-        self._warn_if_uncached()
 
     def _group_member_specs(
         self, group: _members.MemberGroup
@@ -371,7 +360,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                     pipeline.transform(X), target, seed=group.seed, task=task
                 ),
                 "cache": None,
-                "use_cache": False,
             }
             if permutations is not None:
                 entry["permutation"] = permutations[idx]
@@ -670,7 +658,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             context differs from the pass's in any value.
         """
         member = entry["member"]
-        if not (self.kv_cache_ and entry["use_cache"]):
+        if entry["cache"] is None:
             return None
         same = (
             x.shape == member.x.shape
@@ -736,17 +724,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         each chunk of queries and needs memory beside the caches held, so
         the members are cached all together or not at all.
         """
-        network = self._network()
-        if not _limix_stream.cache_supported(network):
-            self.kv_cache_ = False
-            self._uncached_reason = (
-                "this checkpoint's layer layout is not supported"
-            )
-            return
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
         if not entries:
+            return
+        network = self._network()
+        if not _limix_stream.cache_supported(network):
+            self._go_uncached("this checkpoint's layer layout is not supported")
             return
         dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
         needed = sum(
@@ -760,9 +745,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
         free = _free_device_memory(network)
         if free is not None and needed > _CACHE_MEMORY_FRACTION * free:
-            for entry in entries:
-                entry["use_cache"] = False
-            self._uncached_reason = (
+            self._go_uncached(
                 f"the caches need {needed / 1e9:.1f} GB and the process had "
                 f"{free / 1e9:.1f} GB available"
             )
@@ -771,7 +754,6 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             entry["cache"] = _limix_stream.prefill(
                 network, entry["member"], mixed_precision=self.mixed_precision_
             )
-            entry["use_cache"] = True
 
     def _pickled_handle(self, handle: dict[str, Any]) -> dict[str, Any]:
         """A group without its members' caches."""
@@ -793,33 +775,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 entry["cache"] = None
         if partial:
             _release_device_memory(self._network())
-        self._uncached_reason = None
         self._cache_members()
-        self._warn_if_uncached()
-
-    def _warn_if_uncached(self) -> None:
-        """Says, once, how many members run without their cache, and why."""
-        entries = []
-        for handle in self.handles_:
-            entries.extend(handle["members"])
-        if not entries:
-            return
-        uncached = sum(not entry["use_cache"] for entry in entries)
-        if self._uncached_reason is None or not uncached:
-            return
-        if uncached == len(entries):
-            self.kv_cache_ = False
-            off: dict[str, Any] = {"kv_cache": False}
-            self.provenance_ = {**self.provenance_, **off}
-        _warnings.warn(
-            f"LimiX is predicting {uncached} of its {len(entries)} members "
-            f"without the key/value cache ({self._uncached_reason}), so every "
-            "chunk of queries re-runs their context. The answers are the "
-            "same; pass kv_cache=False to silence this. A smaller bag_size "
-            "or fewer n_estimators needs less memory and runs faster, but "
-            "changes the answers.",
-            _ensemble.PerformanceWarning,
-        )
 
     def _member_logits(
         self, entry: dict[str, Any], X: _typing.FloatArray
@@ -828,7 +784,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         network = self._network()
         member = entry["member"]
         queries = entry["pipeline"].transform(X)
-        if self.kv_cache_ and entry["use_cache"]:
+        if entry["cache"] is not None:
             return _limix_stream.decode(
                 network,
                 member,
