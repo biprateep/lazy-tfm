@@ -12,9 +12,9 @@ import threading
 import warnings
 
 import fakes
-import limix_skip
 import numpy as np
 import pytest
+import sources
 import threads
 
 import lazy
@@ -30,9 +30,8 @@ from lazy.models import limix
 @pytest.fixture(autouse=True)
 def _skip_without_the_source(request: pytest.FixtureRequest) -> None:
     """Skips a checkpoint test when LimiX's source is not at hand."""
-    if (
-        request.node.get_closest_marker("checkpoint")
-        and not limix_skip.source_present()
+    if request.node.get_closest_marker("checkpoint") and not sources.present(
+        _limix_source.SOURCE
     ):
         pytest.skip("needs LimiX's source")
 
@@ -676,7 +675,7 @@ def _with_upstreams_pipelines(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not limix_skip.source_present(), reason="needs LimiX's source"
+    not sources.present(_limix_source.SOURCE), reason="needs LimiX's source"
 )
 @pytest.mark.parametrize("context_moves", [False, True])
 def test_the_pass_runs_upstreams_recipe_as_predict_does(

@@ -4,10 +4,10 @@
 
 import math
 
-import limix_skip
 import numpy as np
 import pandas as pd
 import pytest
+import sources
 import standins
 import tiny_classifiers
 
@@ -16,6 +16,7 @@ from lazy import _calibration
 from lazy import _inputs
 from lazy import metrics
 from lazy.models import _differentiable
+from lazy.models import _limix_source
 
 torch = pytest.importorskip("torch")
 
@@ -213,7 +214,7 @@ def _skip_if_missing(backend_name):
     }[backend_name]
     if pkg is not None:
         pytest.importorskip(pkg)
-    elif not limix_skip.source_present():
+    elif not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
 
 

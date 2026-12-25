@@ -16,13 +16,14 @@ import threading
 import types
 import weakref
 
-import limix_skip
 import numpy as np
 import pytest
 from sklearn import base as sklearn_base
+import sources
 import threads
 
 from lazy.models import _hub
+from lazy.models import _limix_source
 from lazy.models import _limix_stream
 from lazy.models import _weights
 from lazy.models import causilo
@@ -470,7 +471,7 @@ _REAL = [
         limix.LimiXBarDistribution,
         {},
         marks=pytest.mark.skipif(
-            not limix_skip.source_present(), reason="needs LimiX"
+            not sources.present(_limix_source.SOURCE), reason="needs LimiX"
         ),
     ),
     pytest.param(

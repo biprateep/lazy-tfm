@@ -10,9 +10,9 @@ import pickle
 import random
 import warnings
 
-import limix_skip
 import numpy as np
 import pytest
+import sources
 
 from lazy.models import _limix_preprocess
 from lazy.models import _limix_source
@@ -20,7 +20,7 @@ from lazy.models import _pinned_source
 from lazy.models import _transforms
 
 needs_limix = pytest.mark.skipif(
-    not limix_skip.source_present(),
+    not sources.present(_limix_source.SOURCE),
     reason="needs LimiX's source ($LAZY_LIMIX_SRC)",
 )
 

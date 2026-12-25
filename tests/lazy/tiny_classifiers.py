@@ -10,8 +10,8 @@ import functools
 import json
 
 import fakes.causilo
-import limix_skip
 import pytest
+import sources
 
 from lazy.models import _hub
 from lazy.models import _kumo_draws
@@ -363,7 +363,7 @@ def install_limix(monkeypatch, folder):
         The placeholder checkpoint path.
     """
     torch = pytest.importorskip("torch")
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
     source = _limix_source.SOURCE.load()
     torch.manual_seed(0)

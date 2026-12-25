@@ -20,9 +20,9 @@ import json
 import pickle
 import sys
 
-import limix_skip
 import numpy as np
 import pytest
+import sources
 import tiny_classifiers
 
 import lazy
@@ -1343,7 +1343,7 @@ def test_limix_matches_upstream_limix_predictor_on_shifted_features(
 ):
     """Confirms upstream's context MinMaxScaler runs on unscaled features."""
     torch = pytest.importorskip("torch")
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
     limix_root = _limix_source.SOURCE.locate(download=False).root
     config_path = (
@@ -1519,7 +1519,7 @@ def test_kumo_checkpoint_predicts_as_upstreams_network(n_classes):
 
 @pytest.mark.checkpoint
 def test_limix_checkpoint_cached_matches_uncached_and_upstream_forward():
-    if not limix_skip.source_present():
+    if not sources.present(_limix_source.SOURCE):
         pytest.skip("needs LimiX's source")
     X, labels = _classes(40, 3)
     uncached = lazy.LimiXBarDistribution(
