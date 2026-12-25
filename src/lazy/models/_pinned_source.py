@@ -313,15 +313,15 @@ class PinnedSource:
             if self._loaded is not None:
                 self._warn_if_redirected(self._loaded.source)
                 return self._loaded
-            for module in sorted(self.dependencies):
-                if util.find_spec(module) is None:
-                    raise ImportError(
-                        f"the {self.backend} backend needs {module!r}, one of "
-                        f"{self.name}'s dependencies, which is not installed. "
-                        "Install them with pip install "
-                        f"'lazy-tfm[{self.backend}]'.",
-                        name=module,
-                    )
+            missing = self.missing()
+            if missing:
+                raise ImportError(
+                    f"the {self.backend} backend needs {missing[0]!r}, one of "
+                    f"{self.name}'s dependencies, which is not installed. "
+                    "Install them with pip install "
+                    f"'lazy-tfm[{self.backend}]'.",
+                    name=missing[0],
+                )
             source = self.locate()
             if source.commit != self.commit:
                 _warnings.warn(
@@ -356,7 +356,7 @@ class PinnedSource:
             Whether the source is there, or would be after a dry run; True
             when the extra is not installed.
         """
-        if any(util.find_spec(module) is None for module in self.dependencies):
+        if self.missing():
             print(
                 f"{self.name}: not installed, skipped "
                 f"('lazy-tfm[{self.backend}]' adds it)."
@@ -375,6 +375,14 @@ class PinnedSource:
                 return False
         print(f"{self.name}: source at {source.root} ({source.origin}).")
         return True
+
+    def missing(self) -> list[str]:
+        """The ``dependencies`` that are not installed, sorted."""
+        return [
+            module
+            for module in sorted(self.dependencies)
+            if util.find_spec(module) is None
+        ]
 
     def packages(self, root: pathlib.Path) -> dict[str, pathlib.Path]:
         """The packages that the backend runs, under ``root``.

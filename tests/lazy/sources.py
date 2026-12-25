@@ -2,8 +2,6 @@
 # Copyright (c) 2025 Biprateep Dey
 """Whether a backend's pinned source is at hand, for the tests that need it."""
 
-from importlib import util
-
 
 def present(source):
     """Whether a pinned source and its dependencies are here.
@@ -19,7 +17,7 @@ def present(source):
         True when ``source.locate`` finds it and every package in
         ``source.dependencies`` is installed.
     """
-    if any(util.find_spec(name) is None for name in source.dependencies):
+    if source.missing():
         return False
     try:
         source.locate(download=False)
