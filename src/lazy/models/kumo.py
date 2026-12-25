@@ -704,22 +704,16 @@ class KumoQuantile(
         # Each member's output names its original class columns in shifted
         # order; reorder by column id to align and average without
         # inverse_transform_target (which handles regression only).
-        present_cols = np.sort(
-            np.array(
-                [int(column) for column in outs[0].numerical_columns],
-                dtype=np.intp,
-            )
-        )
         member_scores = []
         for out in outs:
             cols = list(out.numerical_columns)
-            order = [cols.index(str(int(col))) for col in present_cols]
+            order = [cols.index(str(code)) for code in present]
             tensor = out.numerical[..., order].cpu().double()
             if tensor.ndim == 3:
                 tensor = tensor.squeeze(0)
             member_scores.append(tensor)
         scores = torch.stack(member_scores, dim=0).mean(dim=0)
-        return self._all_class_categorical(len(query), present_cols, scores)
+        return self._all_class_categorical(len(query), present, scores)
 
     def _forward_members(
         self,
