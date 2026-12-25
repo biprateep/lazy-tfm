@@ -21,14 +21,14 @@ hence lazy::
     model.score(X_test, y_test)                        # minus the native CRPS
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
-grid of the target rather than class probabilities. Seven backends ship --
+grid of the target rather than class probabilities. Eight backends ship --
 ``tabpfn``, ``limix`` and ``tabfm`` predict a histogram natively, the last
 from a hierarchy of in-context classifiers, and ``tabicl``, ``kumo``,
-``causilo`` and ``exaone`` quantiles -- behind one set of parameters, and all
-of them write onto whatever :class:`~lazy.grid.Grid` you pass, at prediction
-time, without refitting. The package grew out of photometric redshifts, and
-its benchmark tools (the DC1 catalog, the HSC selection function, the Data
-Challenge metrics) are photo-z's.
+``causilo``, ``exaone`` and ``tabpoint`` quantiles -- behind one set of
+parameters, and all of them write onto whatever :class:`~lazy.grid.Grid` you
+pass, at prediction time, without refitting. The package grew out of
+photometric redshifts, and its benchmark tools (the DC1 catalog, the HSC
+selection function, the Data Challenge metrics) are photo-z's.
 
 The package is laid out as follows.
 
@@ -156,6 +156,7 @@ from lazy.models import TabFMHistogram
 from lazy.models import TabFMPerformanceWarning
 from lazy.models import TabICLQuantile
 from lazy.models import TabPFNBarDistribution
+from lazy.models import TabPOINTQuantile
 from lazy.models import UnknownNameError
 from lazy.models import WeightOptimizationResult
 from lazy.pipeline import LazyPipeline
@@ -203,6 +204,7 @@ __all__ = [
     "TabFMPerformanceWarning",
     "TabICLQuantile",
     "TabPFNBarDistribution",
+    "TabPOINTQuantile",
     "Tabularizer",
     "UnknownNameError",
     "WeightOptimizationResult",

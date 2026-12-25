@@ -13,6 +13,7 @@ switching between them is a string change rather than an import change::
     model = LazyModel("kumo", n_estimators=8)
     model = LazyModel("causilo", n_estimators=8)
     model = LazyModel("exaone", n_estimators=8)
+    model = LazyModel("tabpoint", n_estimators=8)
 
     model.fit(X_train, y_train)
     pdfs = model.predict_proba(X_test, y_grid)
@@ -24,7 +25,8 @@ The concrete classes (:class:`lazy.models.tabfm.TabFMHistogram`,
 :class:`lazy.models.limix.LimiXBarDistribution`,
 :class:`lazy.models.kumo.KumoQuantile`,
 :class:`lazy.models.causilo.CausiloQuantile`,
-:class:`lazy.models.exaone.EXAONEQuantile`) remain importable and behave
+:class:`lazy.models.exaone.EXAONEQuantile`,
+:class:`lazy.models.tabpoint.TabPOINTQuantile`) remain importable and behave
 identically -- a fitted ``LazyModel`` holds one as ``estimator_`` and delegates
 to it. Use the concrete class when you want its parameters documented at your
 fingertips; use ``LazyModel`` when the backend is a configuration value, which
@@ -127,8 +129,9 @@ class LazyModel(base.BaseDensityRegressor):
             ``"causilo"`` at ``version="v1.0"``). ``"tabfm"`` builds the
             density from a hierarchy of in-context classifiers, ``"tabicl"``,
             ``"kumo"``, ``"causilo"`` and ``"exaone"`` from a quantile
-            regression head, ``"tabpfn"`` and ``"limix"`` from the bucket
-            masses TabPFN and LimiX-2 predict natively.
+            regression head, ``"tabpoint"`` from the weights it gives the
+            context rows, ``"tabpfn"`` and ``"limix"`` from the bucket masses
+            TabPFN and LimiX-2 predict natively.
         y_grid: Default output grid for this model: a
             :class:`lazy.grid.Grid`, an array of bin centers, or ``None``
             for the backend's native grid (its ``native_grid_`` after fit).
@@ -140,8 +143,9 @@ class LazyModel(base.BaseDensityRegressor):
             :class:`lazy.models.tabpfn.TabPFNBarDistribution`,
             :class:`lazy.models.limix.LimiXBarDistribution`,
             :class:`lazy.models.kumo.KumoQuantile`,
-            :class:`lazy.models.causilo.CausiloQuantile` and
-            :class:`lazy.models.exaone.EXAONEQuantile` for what each
+            :class:`lazy.models.causilo.CausiloQuantile`,
+            :class:`lazy.models.exaone.EXAONEQuantile` and
+            :class:`lazy.models.tabpoint.TabPOINTQuantile` for what each
             accepts; a name the backend does not take raises ``TypeError``
             at ``fit``, naming the class.
 

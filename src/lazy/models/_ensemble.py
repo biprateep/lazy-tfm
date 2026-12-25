@@ -153,8 +153,8 @@ the model's own setting.
 
 MANY_CLASSES: tuple[str, ...] = ("hierarchical", "ecoc")
 """How an upstream classifier goes beyond its own number of classes, which a
-backend declares in ``many_classes``: a hierarchy of classifiers (TabICL's),
-or error-correcting output codes (ECOC, Kumo's, Causilo's and EXAONE's).
+backend declares in ``many_classes``: a hierarchy of classifiers, or
+error-correcting output codes (ECOC).
 """
 
 REQUIRED_PROVENANCE: tuple[str, ...] = (

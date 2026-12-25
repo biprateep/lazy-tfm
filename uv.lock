@@ -2143,6 +2143,10 @@ tabfm = [
 tabicl = [
     { name = "tabicl" },
 ]
+tabpoint = [
+    { name = "safetensors" },
+    { name = "torch" },
+]
 tfc-t0 = [
     { name = "chronos-forecasting" },
     { name = "safetensors" },
@@ -2215,6 +2219,7 @@ requires-dist = [
     { name = "qp-prob", marker = "extra == 'qp'", specifier = ">=1.1" },
     { name = "safetensors", marker = "extra == 'encoders'", specifier = ">=0.4.3" },
     { name = "safetensors", marker = "extra == 'tabfm'", specifier = ">=0.4.3" },
+    { name = "safetensors", marker = "extra == 'tabpoint'", specifier = ">=0.4.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },
     { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.4.0,<0.5" },
@@ -2228,11 +2233,12 @@ requires-dist = [
     { name = "torch", marker = "extra == 'encoders'", specifier = ">=2.9.1" },
     { name = "torch", marker = "extra == 'exaone'", specifier = ">=2.9.1" },
     { name = "torch", marker = "extra == 'limix'", specifier = ">=2.9.1" },
+    { name = "torch", marker = "extra == 'tabpoint'", specifier = ">=2.10" },
     { name = "torchvision", marker = "extra == 'encoders'", specifier = ">=0.24.1" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "transformers", marker = "extra == 'encoders'", specifier = ">=5.27.1,<5.28" },
 ]
-provides-extras = ["tabfm", "tabicl", "tabpfn", "plotting", "kumo", "causilo", "exaone", "limix", "encoders", "tirex", "tfc-t0", "multabench", "qp", "all"]
+provides-extras = ["tabfm", "tabicl", "tabpfn", "plotting", "kumo", "causilo", "exaone", "tabpoint", "limix", "encoders", "tirex", "tfc-t0", "multabench", "qp", "all"]
 
 [package.metadata.requires-dev]
 changelog = [{ name = "towncrier", specifier = ">=25" }]

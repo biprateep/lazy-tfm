@@ -4,10 +4,10 @@
 
 Each check needs the upstream package, so it runs in the backends job. The
 fakes of TabFM and Kumo patch or subclass upstream's own classes, which fails
-as soon as a name they use goes away, and the code of LimiX and EXAONE Tabular
-is not on PyPI; so the stand-in classes of TabPFN, TabICL and Causilo are the
-ones checked here. The TabPFN and Causilo fakes also bind their constructors'
-arguments to upstream's signatures.
+as soon as a name they use goes away, and the code of LimiX, EXAONE Tabular and
+TabPOINT is not on PyPI; so the stand-in classes of TabPFN, TabICL and Causilo
+are the ones checked here. The TabPFN and Causilo fakes also bind their
+constructors' arguments to upstream's signatures.
 """
 
 import importlib

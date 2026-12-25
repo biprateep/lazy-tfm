@@ -11,6 +11,7 @@ BACKEND_SETTINGS = {
     "exaone": {"n_estimators": 2, "chunk_size": 7},
     "kumo": {"version": "v1-small", "n_estimators": 2, "chunk_size": 7},
     "limix": {"n_estimators": 2, "chunk_size": 7},
+    "tabpoint": {"n_estimators": 2, "chunk_size": 7},
     "tabpfn": {"n_estimators": 2, "chunk_size": 7},
     "tabicl": {"n_estimators": 2, "chunk_size": 7},
     "tabfm": {

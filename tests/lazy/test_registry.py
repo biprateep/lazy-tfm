@@ -341,8 +341,9 @@ def _plugin(name="mymodel", versions=("v2",), default="v2"):
 def test_a_registered_backend_is_found_by_its_name(tables):
     cls = _plugin(versions=("v1", "v2"))
     lazy.models.register("mymodel", cls)
-    assert lazy.list_estimators()[-1] == "tabpfn"
-    assert "mymodel" in lazy.list_estimators()
+    names = lazy.list_estimators()
+    assert "mymodel" in names
+    assert names == sorted(names)
     assert lazy.list_versions("mymodel") == ["v1", "v2"]
     assert lazy.get_checkpoint("mymodel").version == "v2"
     assert type(lazy.LazyModel("mymodel")._build()) is cls

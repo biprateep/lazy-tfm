@@ -7,9 +7,10 @@ lazy runs each upstream classifier at its own recipe; here its
 TabFM, Causilo, Kumo Tabular, LimiX-2 and EXAONE Tabular) with the same
 members, seed and rows. Most tests run upstream's code on a small seeded random
 network of the release's architecture, which needs the package and torch (plus
-the source tree of LimiX and of EXAONE Tabular for theirs) but no download;
-those marked ``checkpoint`` load the pinned weights, on the CPU, and run only
-with ``LAZY_RUN_CHECKPOINT_TESTS=1``.
+the source tree of LimiX, EXAONE Tabular and TabPOINT for theirs) but no
+download; those marked ``checkpoint`` load the pinned weights, on the CPU, and
+run only with ``LAZY_RUN_CHECKPOINT_TESTS=1``. TabPOINT's engine is compared
+with upstream's classifier in test_tabpoint_engine.py.
 """
 
 import collections
@@ -1491,6 +1492,31 @@ def test_exaone_caches_regressor_and_classifier_separately(exaone_networks):
     del exaone_networks
     _assert_regression_bitwise(lazy.EXAONEQuantile)
     assert len(_weights._NETWORKS) == 2
+
+
+# -- TabPOINT --------------------------------------------------------------
+
+
+@pytest.fixture
+def tabpoint_network(monkeypatch, tmp_path):
+    """A seeded random TabPOINT network, which serves both tasks."""
+    return tiny_classifiers.install_tabpoint(monkeypatch, tmp_path)
+
+
+def test_tabpoint_pickle_and_constant_bag_succeed(tabpoint_network):
+    del tabpoint_network
+    _assert_constant_bag_and_pickle(lazy.TabPOINTQuantile)
+
+
+def test_tabpoints_class_api_check_passes_on_upstreams_code(tabpoint_network):
+    del tabpoint_network
+    testing.backend_checks("tabpoint", n_estimators=2)["class_api"]()
+
+
+def test_tabpoint_regression_is_unchanged(tabpoint_network):
+    del tabpoint_network
+    _assert_regression_bitwise(lazy.TabPOINTQuantile)
+    assert len(_weights._NETWORKS) == 1
 
 
 # -- Real-weight CPU parity checks -----------------------------------------
